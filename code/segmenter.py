@@ -1,0 +1,195 @@
+"""话题切点选择器（不依赖大模型“理解”，结果可复现）。
+思路：TextTiling 式语义分割 + 真实停顿 + 转折词 + 句子完整性。
+ 1) 每句算语义向量；每个“句间空隙”取前后各约 WIN 秒的内容，比较相似度，相似度出现“谷”的地方就是话题切换；
+ 2) 综合打分 = 语义谷深度 + 停顿加分 + 转折词加分 − 句子没说完的扣分 − 残句扣分；
+ 3) 按目标章长贪心选点，保证最短章长；过长的章再补切点。
+"""
+import json, math, re, urllib.request
+from pathlib import Path
+
+import config
+OLLAMA = config.OLLAMA_URL
+EMB_MODEL = config.EMB_MODEL
+WIN = 75.0            # 比较窗口(秒)
+MIN_CHAPTER = 90.0    # 最短章长
+MAX_CHAPTER = 600.0   # 最长章长(超过会补切点)
+TARGET_LEN = 300.0    # 目标平均章长(秒)
+
+MARKERS = ("下面", "接下来", "另外", "首先", "其次", "再次", "最后", "那么最后", "第二", "第三", "第四", "第一", "再来",
+           "接着", "好的", "好，", "谢谢", "现在", "下一", "接下去", "下一个", "还有就是", "此外", "除此之外", "最后一", "那我们", "我们来看",
+           "有请", "欢迎", "感谢", "提问", "请问", "我想问", "问一下")
+STRONG_DANGLING = ("和", "与", "及", "以及", "并", "而", "从而", "更加", "例如", "例如像", "像", "把", "被", "将", "通过", "利用", "因为", "如果", "但是", "所以", "比较", "还要", "要")
+WEAK_DANGLING = ("的", "地", "得")
+FILLERS = "呢啊呃嗯吧吗呀哦哈噢哎唉，。！？、,.!? "     # 句末口头语/标点，判断前先去掉
+# 以这些词开头，说明这句话是接着上一句说的(半句)，不太可能是新话题的开头
+CONT_START = ("到", "恢复", "提供", "并", "而且", "以及", "和", "与", "及", "来", "去", "从而", "使", "让", "进行", "实现", "能够", "也", "还", "又", "就", "才", "都", "同时", "其中")
+
+
+def _norm(t):
+    return "".join(ch for ch in t if ch.isalnum())
+
+
+def embed(texts, cache=None):
+    """取句向量（带本地缓存，文字内容变了缓存自动失效）。"""
+    import hashlib
+    h = hashlib.md5("|#|".join(texts).encode("utf-8")).hexdigest()
+    if cache and Path(cache).exists():
+        try:
+            d = json.loads(Path(cache).read_text(encoding="utf-8"))
+            if isinstance(d, dict) and d.get("hash") == h:
+                return d["emb"]
+        except Exception:
+            pass
+    out = []
+    for i in range(0, len(texts), 32):
+        batch = [t if t.strip() else "。" for t in texts[i:i + 32]]
+        req = urllib.request.Request(OLLAMA + "/api/embed", json.dumps({"model": EMB_MODEL, "input": batch}).encode(),
+                                     {"Content-Type": "application/json"})
+        out += json.loads(urllib.request.urlopen(req, timeout=300).read())["embeddings"]
+    if cache:
+        Path(cache).write_text(json.dumps({"hash": h, "emb": out}), encoding="utf-8")
+    return out
+
+
+def _wmean(vecs, weights):
+    dim = len(vecs[0]); acc = [0.0] * dim; tw = sum(weights) or 1.0
+    for v, w in zip(vecs, weights):
+        for k in range(dim):
+            acc[k] += v[k] * w
+    return [a / tw for a in acc]
+
+
+def _cos(a, b):
+    na = math.sqrt(sum(x * x for x in a)); nb = math.sqrt(sum(x * x for x in b))
+    return sum(x * y for x, y in zip(a, b)) / (na * nb) if na and nb else 0.0
+
+
+def _z(xs):
+    m = sum(xs) / len(xs); sd = math.sqrt(sum((x - m) ** 2 for x in xs) / len(xs)) or 1.0
+    return [(x - m) / sd for x in xs]
+
+
+def score_gaps(S, P, E):
+    """对每个句间空隙(k=1..n-1，即第 k 句之前)打分，返回 [(k, score, parts)]。"""
+    n = len(S)
+    w = [max(len(_norm(s["text"])), 1) for s in S]
+    sim = []
+    for k in range(1, n):
+        t0 = S[k]["start"]
+        L = [i for i in range(k) if S[i]["start"] >= t0 - WIN] or [k - 1]
+        R = [i for i in range(k, n) if S[i]["end"] <= t0 + WIN] or [k]
+        if len(L) < 2 and k - 2 >= 0: L = [k - 2, k - 1]
+        if len(R) < 2 and k + 1 < n: R = [k, k + 1]
+        sim.append(_cos(_wmean([E[i] for i in L], [w[i] for i in L]), _wmean([E[i] for i in R], [w[i] for i in R])))
+    # 平滑后求“谷深度”
+    sm = [sum(sim[max(0, i - 1):i + 2]) / len(sim[max(0, i - 1):i + 2]) for i in range(len(sim))]
+    depth = []
+    for i in range(len(sm)):
+        l = i
+        while l > 0 and sm[l - 1] >= sm[l]: l -= 1
+        r = i
+        while r < len(sm) - 1 and sm[r + 1] >= sm[r]: r += 1
+        depth.append((sm[l] - sm[i]) + (sm[r] - sm[i]))
+    dz = _z(depth)
+    res = []
+    for i in range(len(sm)):
+        k = i + 1
+        txt, prev = S[k]["text"].strip(), S[k - 1]["text"].strip()
+        pz = min(P.get(S[k]["id"], 0.0), 1.5) / 1.5            # 停顿 0~1
+        head = txt.lstrip(FILLERS)
+        marker = 1.0 if head.startswith(MARKERS) else 0.0
+        contstart = 1.0 if (not marker and head.startswith(CONT_START)) else 0.0
+        pe = prev.rstrip(FILLERS)
+        dang = 1.0 if pe.endswith(STRONG_DANGLING) else (0.4 if pe.endswith(WEAK_DANGLING) else 0.0)
+        frag = 1.0 if len(_norm(txt)) <= 3 else 0.0
+        dzc = max(-1.0, min(dz[i], 4.0))
+        score = (0.7 * dzc + 1.2 * pz + 1.6 * marker - 1.2 * dang - 1.0 * contstart - 2.5 * frag
+                 - (0.8 if P.get(S[k]["id"], 0.0) < 0.35 else 0.0))
+        res.append((k, score, {"depth_z": round(dz[i], 2), "pause": round(P.get(S[k]["id"], 0.0), 2), "marker": marker, "dangling": dang, "contstart": contstart, "frag": frag, "sim": round(sim[i], 3)}))
+    return res
+
+
+THRESHOLD = 1.5       # 综合分达到这个值才当切点
+MAX_DENSITY = 150.0   # 平均每章至少这么多秒(防止切太碎)
+
+
+def choose(S, P, E, total=None, target=None):
+    """返回 [(k, score, parts)]，k 为章节起始句的下标(不含第 0 句)。
+    按综合分从高到低选，分数不够不选，保证最短章长；过长的章再补切点。"""
+    scored = score_gaps(S, P, E)
+    total = total or (S[-1]["end"] - S[0]["start"])
+    max_n = max(int(total / MAX_DENSITY) - 1, 0)
+    chosen = []
+    t_first, t_last = S[0]["start"], S[-1]["end"]
+
+    def ok(k, minlen=MIN_CHAPTER):
+        t = S[k]["start"]
+        return t - t_first >= minlen and t_last - t >= minlen and all(abs(t - S[c[0]]["start"]) >= minlen for c in chosen)
+
+    for k, sc, parts in sorted(scored, key=lambda x: -x[1]):
+        if sc < THRESHOLD or len(chosen) >= max_n:
+            break
+        if ok(k):
+            chosen.append((k, sc, parts))
+    # 过长的章补切点
+    while True:
+        bounds = sorted([0] + [c[0] for c in chosen])
+        edges = [S[b]["start"] for b in bounds] + [t_last]
+        long_i = next((i for i in range(len(bounds)) if edges[i + 1] - edges[i] > MAX_CHAPTER), None)
+        if long_i is None:
+            break
+        lo, hi = edges[long_i], edges[long_i + 1]
+        # 补切点时不选残句(“啊。”“嗯。”)；整段全是语气词(等待画面/背景音)的话就不硬切，和千问一样整段一章
+        inside = [x for x in scored if lo + MIN_CHAPTER <= S[x[0]]["start"] <= hi - MIN_CHAPTER and ok(x[0])
+                  and x[2]["frag"] == 0 and x[1] > -0.5]
+        if not inside:
+            break
+        chosen.append(max(inside, key=lambda x: x[1]))
+    if target:
+        chosen = rebalance(S, scored, chosen, target[0], target[1])
+    return sorted(chosen)
+
+
+def rebalance(S, scored, chosen, lo, hi):
+    """把章长调到 [lo, hi] 秒：过长的在章内挑得分最高(且尽量居中)的句子边界再切；
+    过短的并到相邻章(去掉两侧里得分较低的那个切点)，合并后不超过 hi。
+    新切的点 parts['forced']=True，表示是为凑时长切的，话题未必变化。"""
+    chosen = sorted(chosen)
+    t_first, t_last = S[0]["start"], S[-1]["end"]
+    floor = lo * 0.85
+
+    def edges():
+        return [t_first] + [S[c[0]]["start"] for c in chosen] + [t_last]
+
+    for _ in range(500):                                   # 先拆长章
+        e = edges()
+        i = max(range(len(e) - 1), key=lambda j: e[j + 1] - e[j])
+        a, b = e[i], e[i + 1]
+        if b - a <= hi:
+            break
+        best = None
+        for k, sc, parts in scored:
+            t = S[k]["start"]
+            if not (a + floor <= t <= b - floor) or parts["frag"] or sc < -1.0:
+                continue
+            v = sc - 3.0 * abs((t - a) / (b - a) - 0.5)
+            if best is None or v > best[0]:
+                best = (v, (k, sc, dict(parts, forced=True)))
+        if best is None:
+            break
+        chosen = sorted(chosen + [best[1]])
+    for _ in range(500):                                   # 再并短章
+        e = edges()
+        short = [j for j in range(len(e) - 1) if e[j + 1] - e[j] < lo]
+        done = True
+        for j in sorted(short, key=lambda j: e[j + 1] - e[j]):
+            opts = []                                      # 去掉 chosen[j-1](与前一章合并) 或 chosen[j](与后一章合并)
+            if j > 0 and e[j + 1] - e[j - 1] <= hi: opts.append((chosen[j - 1][1], j - 1))
+            if j < len(chosen) and e[j + 2] - e[j] <= hi: opts.append((chosen[j][1], j))
+            if opts:
+                chosen.pop(min(opts)[1])
+                done = False
+                break
+        if done:
+            break
+    return chosen

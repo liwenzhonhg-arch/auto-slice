@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+code/config.json
+输出*/
+_中间文件/
+models/
+runtime/
+*.mp4
+*.wav
+*.pcm
+*.ts
