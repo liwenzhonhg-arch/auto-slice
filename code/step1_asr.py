@@ -12,9 +12,10 @@ import wave
 from pathlib import Path
 
 import config
-from flashrt_client import FlashRTClient, ResponseError
+from flashrt_client import FlashRTClient, ResponseError, performance
 from metrics import record
 from state import digest_data, digest_file, write_json, write_text
+from subtitles import sentence_words
 
 NOISE_DB = config._cfg["asr_noise_db"]
 MIN_SIL = config._cfg["asr_min_silence"]
@@ -214,6 +215,7 @@ def main(video=None, work=None):
             if cached.get("identity") != identity or cached.get("bounds") != [a, b]:
                 raise ValueError("ASR chunk cache identity mismatch")
             parsed = cached["result"]
+            record("asr_cache_hit", segment=i)
         else:
             fd, name = tempfile.mkstemp(suffix=".wav", dir=chunks)
             os.close(fd)
@@ -226,27 +228,27 @@ def main(video=None, work=None):
                     obj = client.transcribe(name)
                     elapsed = time.monotonic() - t
                     parsed = parse_transcript(obj, b - a)
-                    timing = obj.get("timing") if isinstance(obj.get("timing"), dict) else {}
-                    server_asr = timing.get("asr_s")
-                    if not isinstance(server_asr, (int, float)) or not math.isfinite(server_asr) or server_asr < 0:
-                        server_asr = None
-                    gateway = obj.get("x_gateway") if isinstance(obj.get("x_gateway"), dict) else {}
-                    provider = gateway.get("provider") if isinstance(gateway.get("provider"), dict) else {}
-                    server_wall = provider.get("e2e_seconds")
-                    if not isinstance(server_wall, (int, float)) or not math.isfinite(server_wall) or server_wall < 0:
-                        server_wall = None
+                    perf = performance(obj)
+                    server_asr = perf["server_asr_seconds"]
+                    server_rtf = perf["server_asr_rtf"]
+                    if server_rtf is None and server_asr is not None:
+                        server_rtf = server_asr / (b-a)
                     record("asr_chunk", duration_seconds=b-a, elapsed_seconds=elapsed,
                            application_rtf=elapsed/(b-a), server_asr_seconds=server_asr,
-                           server_asr_rtf=server_asr/(b-a) if server_asr is not None else None,
-                           server_reported_e2e_seconds=server_wall,
+                           server_asr_rtf=server_rtf, server_reported_e2e_seconds=perf["server_e2e_seconds"],
+                           performance_raw=perf["raw"],
                            timing_source=parsed["timing_source"])
                 write_json(p, {"identity": identity, "bounds": [a, b], "result": parsed})
             finally:
                 Path(name).unlink(missing_ok=True)
-        for item in parsed["segments"]:
-            sentences.append({"id": len(sentences), "start": round(a + item["start"], 3),
-                              "end": round(a + item["end"], 3), "text": item["text"],
-                              "timing_source": parsed["timing_source"]})
+        aligned = sentence_words(parsed["segments"], parsed.get("words", []))
+        for item, words in zip(parsed["segments"], aligned):
+            row = {"id": len(sentences), "start": round(a + item["start"], 3),
+                   "end": round(a + item["end"], 3), "text": item["text"],
+                   "timing_source": parsed["timing_source"]}
+            if words:
+                row["words"] = [dict(w, start=round(a+w["start"], 3), end=round(a+w["end"], 3)) for w in words]
+            sentences.append(row)
         print(f"进度 {i+1}/{len(segs)}", flush=True)
     if not sentences:
         raise ValueError("No speech was found in the input audio")

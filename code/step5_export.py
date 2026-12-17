@@ -5,6 +5,7 @@
 import json, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 from metrics import record
+from subtitles import split_ranges, subtitle_cues
 
 NL = "\n"
 SRT_CHARS = 12   # 字幕每行字数（竖屏成片直接用这份字幕，手机屏上一行放得下）
@@ -24,35 +25,14 @@ def srt_time(t):
 
 
 def split_text(text, limit=18):
-    """按标点切成不超过 limit 字的字幕行。"""
-    parts = [p for p in re.split(r"(?<=[，。？！；、,.?!;])", text) if p.strip()]
-    lines, cur = [], ""
-    for p in parts:
-        if len(cur) + len(p) <= limit or not cur:
-            cur += p
-        else:
-            lines.append(cur); cur = p
-    if cur: lines.append(cur)
-    out = []
-    for l in lines:      # 仍然过长的硬切
-        while len(l) > limit + 6:
-            out.append(l[:limit]); l = l[limit:]
-        out.append(l)
-    return [re.sub(r"[，。、；,.;]+$", "", l) for l in out if l.strip()]
+    return [text[a:b] for a, b in split_ranges(text, limit)]
 
 
-def make_srt(sents, t0):
-    idx, blocks = 1, []
-    for s in sents:
-        lines = split_text(s["text"], SRT_CHARS)
-        total = sum(len(l) for l in lines) or 1
-        a = s["start"]
-        for l in lines:
-            b = a + (s["end"] - s["start"]) * len(l) / total
-            blocks.append(f"{idx}{NL}{srt_time(a - t0)} --> {srt_time(b - t0)}{NL}{l}{NL}")
-            idx += 1
-            a = b
-    return NL.join(blocks)
+def make_srt(sents, t0, end=None):
+    end = end if end is not None else max((s["end"] for s in sents), default=t0)
+    cues = subtitle_cues(sents, t0, end, SRT_CHARS)
+    return NL.join(f"{i}{NL}{srt_time(a/1000)} --> {srt_time(b/1000)}{NL}{text}{NL}"
+                   for i, (a, b, text) in enumerate(cues, 1))
 
 
 def safe(name):
@@ -96,7 +76,7 @@ def main(video, work, outdir):
         seg = [s for s in S if c["start_id"] <= s["id"] <= c["end_id"]]
         # 字幕和标题是给人工复核修改的：已存在(可能被人改过)就不覆盖
         if not (cdir / f"{stem}.srt").exists():
-            (cdir / f"{stem}.srt").write_text(make_srt(seg, c["start"]), encoding="utf-8")
+            (cdir / f"{stem}.srt").write_text(make_srt(seg, c["start"], c["end"]), encoding="utf-8")
         if not (cdir / f"{stem}_标题.txt").exists():
             from titles import make_title
             (cdir / f"{stem}_标题.txt").write_text(make_title(c) + NL, encoding="utf-8")
