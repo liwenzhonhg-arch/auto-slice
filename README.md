@@ -48,6 +48,31 @@ curl -fsS -H "Authorization: Bearer $KEY" "$HOST/v1/jobs/$JOB/log"
 
 命令行运行可使用 `runtime/venv/bin/python code/run.py "$VIDEO" "$OUT"`。阶段边界和模型切换见 [K3 部署](docs/K3_DEPLOYMENT.md)。
 
+## 分章和纠错
+
+分章目标的优先级依次为命令行、任务 JSON 的 `target`、配置中的 `default_target`。默认目标为 120 至 210 秒。任务中的 `target: null` 和命令行的 `--semantic-only` 均选择纯语义分章。HTTP 表单的 `target=none` 也选择纯语义分章。
+
+```bash
+python code/run.py "$VIDEO" "$OUT" --target-min 120 --target-max 210
+python code/run.py "$VIDEO" "$OUT_SEMANTIC" --semantic-only
+```
+
+分章使用语义相似度、停顿、转折词和句子完整性评分。为满足时长补切的点会标为低置信度，无法满足目标时会在 `chapter_plan.json` 中记录原因。
+
+`correction_batch_size` 默认 5，设为 1 可运行单句基线。上下文预算不足时缩小批次，响应校验失败时有限重试并拆分批次。默认 `correction_domain=general`，也支持 `technology` 和 `medical`。医学替换表仅在选择医学领域时启用。可通过 `custom_terms` 数组或 `custom_terms_file` 指定本地 JSON 术语数组，例如 `["Codex", "HyperFrames", "Claude Code"]`。
+
+字幕优先使用可对齐的词级时间戳，保留英文单词和技术标识的完整性。纠错导致无法可靠对齐时按比例分配时间。已有标题和字幕文件会保留。
+
+## 缓存迁移
+
+修改源码或模型配置后，使用新的输出目录。下面的命令将校验旧任务并导入兼容的 ASR 和向量缓存，旧目录保持不变。
+
+```bash
+python code/run.py "$VIDEO" "$NEW_OUT" --reuse-from "$OLD_OUT"
+```
+
+导入结果记录在新目录的 `_中间文件/cache_import.json`。向量还须与纠错后的文本完全匹配。无法验证的阶段会重新运行。已有任务不能直接修改哈希继续使用。详细步骤见 [K3 部署](docs/K3_DEPLOYMENT.md)。
+
 ## 文档
 
 - [适配说明](docs/FLASHRT_ADAPTATION.md)

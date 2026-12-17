@@ -1,180 +1,135 @@
-# K3 部署与联调
+# K3 部署与安全更新
 
-以下使用已有应用容器，先将 `CONTAINER` 设置为本机容器名。命令分别标明执行位置。三模型是否能同时驻留需观察宿主机实际内存。先按阶段启动模型可降低并发驻留需求。应用和模型服务默认只监听本机。
+## 环境
 
-## 1. 检查宿主机与模型
+应用运行在已有的 Debian 13 riscv64 容器。容器使用 host 网络，不需要特权模式或宿主机目录挂载。宿主机管理 FlashCLI、FlashRT 和模型权重，应用通过三个独立 HTTP 端口访问服务。模型按阶段切换。
 
-在 K3 宿主机执行以下命令查看设备和容器状态。
+## 更新现有容器
 
-```bash
-read -r -p "Container name: " CONTAINER
-uname -m
-cat /etc/os-release
-free -h
-flashcli --version
+先在宿主机检查容器。以下命令使用现有容器名。
+
+~~~bash
+CONTAINER=k3-ai-host
 docker inspect --format '{{.Name}} {{.HostConfig.NetworkMode}} {{.HostConfig.Privileged}} {{json .Mounts}}' "$CONTAINER"
-docker stats --no-stream "$CONTAINER"
-```
-
-在宿主机设置 Bundle Ref 并查看当前 CLI 的专用帮助。以下帮助用于确认版本支持的参数、上下文预算和鉴权方式。
-
-```bash
-read -r -p "Authorized ASR bundle ref: " ASR
-read -r -p "Authorized LLM bundle ref: " LLM
-read -r -p "Authorized EMB bundle ref: " EMB
-flashcli serve "$ASR" --help
-flashcli serve "$LLM" --help
-flashcli serve "$EMB" --help
-```
-
-以下是 serve 参数示例。确认本机帮助后，在宿主机的独立终端分别前台启动。先检查端口是否已被占用，遇到已有服务时选择其他端口并同步修改应用配置。
-
-```bash
-ss -ltn '( sport = :8790 or sport = :8791 or sport = :8792 )'
-# ASR 终端
-flashcli serve "$ASR" --host 127.0.0.1 --port 8790 --accuracy-level 0.99
-# LLM 终端
-flashcli serve "$LLM" --host 127.0.0.1 --port 8791 --accuracy-level 0.99 --max-seq 4096
-# Embedding 终端
-flashcli serve "$EMB" --host 127.0.0.1 --port 8792 --accuracy-level 0.99
-```
-
-每个终端需先设置对应的变量。按阶段运行时只启动当前所需服务。停止自己启动的前台服务可按 Ctrl+C，先确认没有任务正在使用它。
-
-在宿主机查询实际 HTTP ID 和 ASR 限制。若服务设置了 Key，按其帮助为请求加上 Authorization 头，并在应用配置中填写对应 Key。
-
-```bash
-curl -fsS http://127.0.0.1:8790/v1/audio/spec
-curl -fsS http://127.0.0.1:8791/v1/models
-curl -fsS http://127.0.0.1:8792/v1/models
-```
-
-准备有权使用的短音频，将其路径设为 `WAV`。将下列请求中的模型 ID 替换为服务实际返回的 ID。以下请求用于独立核对实际返回结构。模型 ID 以查询结果为准。
-
-```bash
-curl -fsS http://127.0.0.1:8790/v1/audio/transcriptions \
-  -F "file=@$WAV" \
-  -F "model=<ASR_HTTP_MODEL_ID>" \
-  -F response_format=verbose_json \
-  -F 'timestamp_granularities[]=word' -F 'timestamp_granularities[]=segment'
-curl -fsS http://127.0.0.1:8791/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"<LLM_HTTP_MODEL_ID>","stream":false,"max_tokens":64,"messages":[{"role":"user","content":"用一句话介绍视频字幕。"}]}'
-curl -fsS http://127.0.0.1:8792/v1/embeddings \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"<EMBEDDING_HTTP_MODEL_ID>","input":["第一句","第二句"]}'
-```
-
-ASR 检查文本、segments、words 和 x_gateway。LLM 检查 choices、message 和 usage。Embedding 检查 data 的 index、数量和维度。若参数不支持，先核对对应 Bundle help 和返回错误，再调整配置。
-
-宿主机可用 `free -h` 查看整体内存，使用 `ps -eo pid,ppid,rss,args` 找到自己的模型服务及子进程。可按 PID 读取 `/proc/<PID>/smaps_rollup` 的 Pss 和 Rss。多个进程的 RSS 相加可能重复计算共享页。`docker stats --no-stream "$CONTAINER"` 单独反映容器指标，不能作为宿主机模型的精确内存值。
-
-## 2. 获取代码与安装
-
-在宿主机进入已有容器。下方使用已公开的独立仓库和 `main` 分支。
-
-```bash
 docker exec -it "$CONTAINER" bash
-```
+~~~
 
-以下命令在容器内执行。检查现有项目和虚拟环境，先保留未提交的修改和配置。
+以下在容器内执行。输入现有应用目录，保留原源码、配置、虚拟环境、素材和历史任务。新版本克隆到同级新目录。
 
-```bash
-read -r -p "Existing application path: " APP
-PARENT=$(dirname "$APP")
-REPO=https://github.com/liwenzhonhg-arch/auto-slice.git
-BRANCH=main
-ls -la "$APP"
-test ! -d "$APP/.git" || git -C "$APP" status --short --branch
-test ! -x "$APP/runtime/venv/bin/python" || "$APP/runtime/venv/bin/python" --version
-```
+~~~bash
+set -e
+read -r -p "Existing application directory: " APP
+APP=$(realpath "$APP")
+test -d "$APP/code"
+NEW="${APP%/}.update-$(date +%Y%m%d-%H%M%S)"
+test ! -e "$NEW"
+command -v git
+git clone --branch main --single-branch https://github.com/liwenzhonhg-arch/auto-slice.git "$NEW"
+git -C "$NEW" rev-parse HEAD
+git -C "$NEW" status --short --branch
+~~~
 
-如已有干净 Git 工作区，可获取目标分支并仅执行快进。发生分支分歧或存在未提交修改时先保留现场，核对后使用下方暂存方式。
+如果容器没有 Git，可由容器管理员使用 APT 安装 `git` 后再执行克隆。不要将含私有配置的旧目录加入 Git。
 
-```bash
-git -C "$APP" fetch "$REPO" "$BRANCH"
-git -C "$APP" merge --ff-only FETCH_HEAD
-```
+保留现有配置及其数据目录。下面按标准虚拟环境路径读取旧配置，实际路径不同请先调整 `OLDPY`。如服务原来使用 `FLASHRT_CONFIG`，继续使用该文件。
 
-如现有目录不是 Git 工作区，先克隆到同级暂存目录。保留现有 runtime 和 data。下例备份已有源码，再从 Git 归档展开新源码。执行前先检查暂存仓库的文件清单，确认应用已停止且备份空间足够。
+~~~bash
+OLDPY="$APP/runtime/venv/bin/python"
+CFG="${FLASHRT_CONFIG:-$APP/code/config.json}"
+test -x "$OLDPY"
+test -f "$CFG"
+CFG=$(realpath "$CFG")
+DATA=$(FLASHRT_CONFIG="$CFG" "$OLDPY" -c 'import sys; sys.path.insert(0,sys.argv[1]); import config; print(config._cfg["data_dir"])' "$APP/code")
+LOG=$(FLASHRT_CONFIG="$CFG" "$OLDPY" -c 'import sys; sys.path.insert(0,sys.argv[1]); import config; print(config._cfg["log_dir"])' "$APP/code")
+export FLASHRT_CONFIG="$CFG" FLASHRT_DATA_DIR="$DATA" FLASHRT_LOG_DIR="$LOG"
+export FLASHRT_VENV="$APP/runtime/venv"
+if ! "$FLASHRT_VENV/bin/python" "$NEW/code/envcheck.py" --local-only; then
+  export FLASHRT_VENV="$NEW/runtime/venv"
+  bash "$NEW/install_flashrt.sh"
+  "$FLASHRT_VENV/bin/python" "$NEW/code/envcheck.py" --local-only
+fi
+~~~
 
-```bash
-STAGE=$(mktemp -d "$PARENT/auto-slice-src.XXXXXX")
-git clone --branch "$BRANCH" --single-branch "$REPO" "$STAGE"
-git -C "$STAGE" rev-parse HEAD
-git -C "$STAGE" ls-files
-BACKUP=$(mktemp -d "$PARENT/auto-slice-backup.XXXXXX")
-for name in README.md docs tests requirements.txt install_flashrt.sh start_flashrt.sh 素材 .gitignore .gitattributes; do
-  if [ -e "$APP/$name" ]; then cp -a "$APP/$name" "$BACKUP/"; fi
-done
-if [ -d "$APP/code" ]; then mv "$APP/code" "$BACKUP/code-original"; fi
-git -C "$STAGE" archive HEAD | tar -xf - -C "$APP"
-```
+已有环境只做检查。检查失败时在新目录建立独立环境，原虚拟环境仍保留。
 
-备份可能包含原配置，保留在容器内受限目录。旧配置中的模型字段已变化，请按新示例手动迁移需要的设置。暂存仓库可保留供后续获取更新。
+若使用自定义术语文件，将 `FLASHRT_CUSTOM_TERMS_FILE` 设为原文件的绝对路径。确认旧任务已完成或取消，停止原 Auto-Slice 服务后，在同一容器终端启动新版本。沿用原服务的 API Key 环境变量或配置。
 
-在容器内安装应用依赖，脚本复用 `runtime/venv`，缺少的 Debian 软件包只在容器内安装。无需重装基础 Python 或 Node.js。
-
-```bash
-cd "$APP"
-bash install_flashrt.sh
-test -f code/config.json || cp code/config.flashrt.example.json code/config.json
-```
-
-编辑 `code/config.json` 中的模型地址、HTTP ID、模型版本标识和上下文限制。版本标识用于缓存，可使用本地标签，模型变更时同步更新。环境变量 `FLASHRT_<配置项大写>` 优先于文件。可通过 `FLASHRT_DATA_DIR` 和 `FLASHRT_LOG_DIR` 指定容器内的任务及日志目录。
-
-## 3. 连通性与启动
-
-容器内执行以下命令，确认 host 网络能够访问宿主机服务。缺少某个模型时仍可启动应用，阶段运行时会检查对应服务。
-
-```bash
-curl -fsS http://127.0.0.1:8790/v1/audio/spec
-curl -fsS http://127.0.0.1:8791/v1/models
-curl -fsS http://127.0.0.1:8792/v1/models
-runtime/venv/bin/python code/envcheck.py
-read -r -s -p "Auto-Slice API Key: " KEY
+~~~bash
+cd "$NEW"
+read -r -s -p "Auto-Slice API key: " KEY
+echo
 export SMARTSLICE_API_KEYS="$KEY"
 bash start_flashrt.sh
-```
+~~~
 
-在另一个终端检查 `curl -fsS http://127.0.0.1:8000/healthz`。带 Key 访问 `/v1/health` 可查看各模型检查。需要局域网访问时，在配置中显式修改 `host`，并配置 API Key 和适当的网络访问控制。默认无 Key 时服务拒绝启动。
+在另一宿主机终端检查服务。失败时停止新服务，使用原目录及原配置启动旧服务。新目录和旧任务均保留。
 
-## 4. 视频切片与结果
+~~~bash
+curl -fsS http://127.0.0.1:8000/healthz
+~~~
 
-在能访问服务的终端设置 `KEY`、`VIDEO` 和 `HOST`。上传视频后把返回的 id 设为 `JOB`。
+如监听端口有自定义配置，使用实际端口。带应用鉴权访问 `/v1/health` 可检查模型。模型仅需在相应阶段运行。
 
-```bash
-HOST=http://127.0.0.1:8000
-curl -fsS -H "Authorization: Bearer $KEY" -F "file=@$VIDEO" -F target=120-210 "$HOST/v1/jobs"
-curl -fsS -H "Authorization: Bearer $KEY" "$HOST/v1/jobs/$JOB"
-curl -fsS -H "Authorization: Bearer $KEY" "$HOST/v1/jobs/$JOB/log"
-curl -fsS -H "Authorization: Bearer $KEY" "$HOST/v1/jobs/$JOB/chapters"
-```
+## 分阶段运行
 
-`chapters` 返回的 `video`、`vertical` 是相对文件路径。用 `/v1/jobs/$JOB/files/{path}` 下载，中文路径需 URL 编码。章节可通过 PUT 修改。任务完成后可调用竖屏接口。
+在容器内设置视频和一个新的输出目录。宿主机各自终端按已确认的 FlashCLI 帮助启动对应服务，保持端口与本地配置一致。每阶段完成后再切换模型。
 
-```bash
-curl -fsS -H "Authorization: Bearer $KEY" -X POST "$HOST/v1/jobs/$JOB/vertical"
-```
+在宿主机查看当前版本的帮助和端口。以下启动示例分别在对应的宿主机终端执行，模型引用仅在本地输入。
 
-任务目录位于 `data_dir/jobs/$JOB`，日志在其中的 `log.txt`。切片结果和 `task_metrics.json` 位于 `out`，逐请求记录位于 `out/_中间文件/metrics.jsonl`。竖屏任务的指标保存在对应任务目录。应用日志位于 `log_dir`。
+~~~bash
+ss -ltn '( sport = :8790 or sport = :8791 or sport = :8792 )'
+read -r -p "ASR bundle: " ASR
+flashcli serve "$ASR" --help
+flashcli serve "$ASR" --host 127.0.0.1 --port 8790 --accuracy-level 0.99
+~~~
 
-## 5. 分阶段运行
+~~~bash
+read -r -p "LLM bundle: " LLM
+flashcli serve "$LLM" --help
+flashcli serve "$LLM" --host 127.0.0.1 --port 8791 --accuracy-level 0.99 --max-seq 4096
+~~~
 
-在容器内设置本地视频和新的输出目录，按下列顺序运行。每次保持相同的输入、配置、源码和输出目录。
+~~~bash
+read -r -p "Embedding bundle: " EMB
+flashcli serve "$EMB" --help
+flashcli serve "$EMB" --host 127.0.0.1 --port 8792 --accuracy-level 0.99
+~~~
 
-```bash
-PY=runtime/venv/bin/python
-"$PY" code/run.py "$VIDEO" "$OUT" --stop-after 1
-# ASR 完成后，宿主机切换至 LLM
-"$PY" code/run.py "$VIDEO" "$OUT" --from-stage 2 --stop-after 3
-# 宿主机切换至 Embedding
-"$PY" code/run.py "$VIDEO" "$OUT" --from-stage 4 --stop-after 4 --chapter-phase plan
-# 宿主机切回 LLM
-"$PY" code/run.py "$VIDEO" "$OUT" --from-stage 4 --stop-after 4 --chapter-phase describe
-"$PY" code/run.py "$VIDEO" "$OUT" --from-stage 5
-```
+先确认本机帮助支持这些参数。切换前在自行启动的模型终端按 Ctrl+C，确认对应阶段已完成。
 
-失败后修复对应服务，用相同命令重试。已校验的阶段和分段会复用。更换视频、模型配置或代码时使用新输出目录。服务任务失败或取消后也可调用 `POST /v1/jobs/$JOB/resume`。
+~~~bash
+read -r -p "Video path: " VIDEO
+read -r -p "New output path: " OUT
+PY="$FLASHRT_VENV/bin/python"
+"$PY" "$NEW/code/run.py" "$VIDEO" "$OUT" --stop-after 1
+# Switch to LLM on the host
+read -r -p "Press Enter after starting the LLM: "
+"$PY" "$NEW/code/run.py" "$VIDEO" "$OUT" --from-stage 2 --stop-after 3
+# Switch to Embedding on the host
+read -r -p "Press Enter after starting Embedding: "
+"$PY" "$NEW/code/run.py" "$VIDEO" "$OUT" --from-stage 4 --stop-after 4 --chapter-phase plan
+# Switch to LLM on the host
+read -r -p "Press Enter after starting the LLM: "
+"$PY" "$NEW/code/run.py" "$VIDEO" "$OUT" --from-stage 4 --stop-after 4 --chapter-phase describe
+"$PY" "$NEW/code/run.py" "$VIDEO" "$OUT" --from-stage 5
+~~~
 
-结束时在运行 Auto-Slice 的前台终端按 Ctrl+C。容器、虚拟环境、任务结果和宿主机模型缓存均保留。需要停止自行启动的模型时，在各自的宿主机终端按 Ctrl+C。
+默认目标为 120 至 210 秒。自定义时每次运行都传相同的 `--target-min` 和 `--target-max`，纯语义模式每次传 `--semantic-only`。HTTP 任务的 `target` 可填 `120-210` 或 `none`，省略时使用配置默认值。
+
+## 复用旧任务
+
+选择旧任务的输出目录和一个尚不存在的新目录。首次运行传入 `--reuse-from`，后续阶段使用同一新目录并省略该参数。旧目录不会修改。
+
+~~~bash
+read -r -p "Old output directory: " OLD_OUT
+read -r -p "New output directory: " NEW_OUT
+"$PY" "$NEW/code/run.py" "$VIDEO" "$NEW_OUT" --reuse-from "$OLD_OUT" --stop-after 1
+~~~
+
+检查新目录内 `_中间文件/cache_import.json`。ASR 需通过视频、模型配置、实现版本和阶段产物哈希校验。向量需通过产物哈希、模型配置和实现版本校验，并在分章时核对文本。无法复用的阶段会重新运行。旧任务的人工标题和字幕留在原目录，需人工选择是否带到新结果。
+
+## 验收
+
+检查章节时长、低置信度切点、字幕和视频可解码性。保存 `task_metrics.json` 和 `_中间文件/metrics.jsonl`，分别比较单句与批量纠错。单句基线使用 `FLASHRT_CORRECTION_BATCH_SIZE=1`，批量默认 5，使用不同输出目录。服务端未提供的速度指标为 null。
+
+宿主机用 `free -h` 和对应服务进程的 `/proc/<PID>/smaps_rollup` 观察内存。容器统计不能代表宿主机模型内存。真实 K3 性能须在部署后实测。

@@ -115,18 +115,27 @@ class Handler(BaseHTTPRequestHandler):
             if mode == "invalid_chat_json_once":
                 self.server.mode = ""
                 content = "{"
-            elif "请判断演讲主题" in prompt:
+            elif "判断主题并列出" in prompt:
                 content = json.dumps({"topic": "测试主题", "terms": []}, ensure_ascii=False)
             elif "请纠正下面" in prompt:
-                m = re.search(r"^(\d+)\t(.*)$", prompt, re.M)
-                content = json.dumps({"fixed": [{"id": int(m[1]), "text": m[2]}]}, ensure_ascii=False)
+                matches = re.findall(r"^(\d+)\t(.*)$", prompt, re.M)
+                if mode == "batch_http_error" and len(matches) > 1:
+                    return self.send(413, {})
+                items = [{"id": int(i), "text": text} for i, text in matches]
+                if mode == "string_ids":
+                    for item in items:
+                        item["id"] = str(item["id"])
+                if mode == "bad_batch" and len(items) > 1:
+                    items = items[:-1]
+                content = json.dumps({"fixed": items}, ensure_ascii=False)
             elif "请为一条短视频" in prompt:
-                content = json.dumps({"title": "这是用于测试的短视频标题"}, ensure_ascii=False)
+                content = json.dumps({"title": "" if mode == "bad_title" else "这是用于测试的短视频标题"}, ensure_ascii=False)
             else:
                 content = json.dumps({"title": "测试章节", "summary": "这是用于验证章节输出的测试导读。"}, ensure_ascii=False)
             return self.send(200, {"model": MODELS[kind], "choices": [{"message": {
                 "content": content, "reasoning_content": "ignored"}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 20, "completion_tokens": 10}})
+                "usage": {"prompt_tokens": 20, "completion_tokens": 10},
+                "timing": {"ttft_ms": 250, "prefill_tps": 80, "decode_tps": 12, "e2e_seconds": 2}})
         if kind == "embedding" and path == "/v1/embeddings":
             texts = data.get("input")
             if isinstance(texts, str):

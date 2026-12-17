@@ -1,0 +1,268 @@
+"""Regression tests for K3 compatibility and application behavior."""
+import importlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+import types
+import unittest
+import urllib.error
+import urllib.request
+import wave
+from pathlib import Path
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT / "code"), str(ROOT / "tests")]
+import cache_migration
+import config
+import multipart_support
+import run
+import segmenter
+import step3_correct as correction
+import step5_export
+import subtitles
+from flashrt_client import ResponseError, performance
+from mock_flashrt import MODELS, start
+from state import digest_data, digest_file, write_json
+from titles import make_title
+
+
+class MaintenanceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.server = start()
+        cls.cfg = dict(config._cfg)
+        for kind in MODELS:
+            cls.cfg[kind + "_base_url"] = f"http://127.0.0.1:{cls.server.server_port}/{kind}"
+            cls.cfg[kind + "_model"] = MODELS[kind]
+            cls.cfg[kind + "_bundle"] = "mock-" + kind
+        cls.cfg.update(json_retries=1, validation_retries=1, correction_batch_size=5)
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix=".test-", dir=ROOT)
+        self.path = Path(self.temp.name)
+        self.events = self.path / "events.jsonl"
+        self.config_patch = patch.dict(config._cfg, self.cfg, clear=True)
+        self.config_patch.start()
+        self.env_patch = patch.dict(os.environ, {"FLASHRT_METRICS_PATH": str(self.events)})
+        self.env_patch.start()
+        self.server.mode = ""
+        self.server.offline.clear()
+        self.server.calls.clear()
+
+    def tearDown(self):
+        self.env_patch.stop()
+        self.config_patch.stop()
+        self.temp.cleanup()
+
+    def events_read(self):
+        return [json.loads(s) for s in self.events.read_text(encoding="utf-8").splitlines()] if self.events.exists() else []
+
+    def test_debian_multipart_and_route(self):
+        original = importlib.import_module
+        def debian(name):
+            if name.startswith("multipart"):
+                raise ImportError("no compatibility alias")
+            return original(name)
+        with patch.object(multipart_support.importlib, "import_module", side_effect=debian):
+            self.assertEqual(multipart_support.multipart_module(), "python_multipart")
+        bad = types.SimpleNamespace(__version__="1")
+        with patch.object(multipart_support.importlib, "import_module", return_value=bad):
+            with self.assertRaises(RuntimeError):
+                multipart_support.multipart_module()
+        with patch.dict(sys.modules, {"multipart": None, "multipart.multipart": None}):
+            self.assertEqual(multipart_support.ensure_multipart_compat(), "python_multipart")
+            self.assertIs(sys.modules["multipart"], sys.modules["python_multipart"])
+        self.assertTrue(multipart_support.upload_route())
+
+    def test_http_upload_route_without_media_tools(self):
+        with socket.socket() as sock:
+            sock.bind(("127.0.0.1", 0))
+            port = sock.getsockname()[1]
+        cfg = self.path / "config.json"
+        write_json(cfg, dict(self.cfg, port=port, data_dir=str(self.path / "data"),
+                             log_dir=str(self.path / "logs"), api_keys=["test-key"]))
+        env = dict(os.environ, FLASHRT_CONFIG=str(cfg))
+        with (self.path / "service.log").open("w", encoding="utf-8") as log:
+            proc = subprocess.Popen([sys.executable, str(ROOT / "code" / "service.py")],
+                                    env=env, stdout=log, stderr=log)
+            try:
+                base = f"http://127.0.0.1:{port}"
+                deadline = time.monotonic() + 45
+                while True:
+                    try:
+                        with urllib.request.urlopen(base + "/healthz", timeout=2) as response:
+                            self.assertTrue(json.load(response)["ok"])
+                        break
+                    except (OSError, urllib.error.URLError):
+                        if proc.poll() is not None or time.monotonic() > deadline:
+                            self.fail("Service did not start: " + (self.path / "service.log").read_text(encoding="utf-8"))
+                        time.sleep(.2)
+                boundary = "test-boundary"
+                data = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"sample.mp4\"\r\n"
+                        "Content-Type: video/mp4\r\n\r\n").encode() + b"synthetic" + f"\r\n--{boundary}--\r\n".encode()
+                request = urllib.request.Request(base + "/v1/jobs", data=data, headers={
+                    "Authorization": "Bearer test-key", "Content-Type": "multipart/form-data; boundary=" + boundary})
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    self.assertIn("id", json.load(response))
+            finally:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=15)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+
+    def test_ids_and_safety(self):
+        batch = [{"id": 0}, {"id": 1}]
+        for ids in ([0, 1], ["0", "1"], [0, "1"]):
+            self.assertEqual(correction.validate_fixed({"fixed": [{"id": i, "text": "文本"} for i in ids]}, batch),
+                             ["文本", "文本"])
+        for ids in ([True, 1], [0, 0], [1, 0], [0, 2], [None, 1], ["-1", 1], ["1.0", 1], [0], [0, "x"]):
+            with self.subTest(ids=ids), self.assertRaises(ResponseError):
+                correction.validate_fixed({"fixed": [{"id": i, "text": "文本"} for i in ids]}, batch)
+        with self.assertRaises(ResponseError):
+            correction.validate_fixed({"fixed": [{"text": "缺编号"}, {"id": 1, "text": "文本"}]}, batch)
+        with self.assertRaises(ResponseError):
+            correction.validate_fixed({"fixed": [{"id": 0, "text": 2}, {"id": 1, "text": "文本"}]}, batch)
+        self.assertFalse(correction.safe_edit("原始句子", "原始句子增加很多内容"))
+
+    def run_correction(self, name, mode, size):
+        work = self.path / name
+        work.mkdir()
+        body = [{"id": i, "text": f"这是第{i}句技术讨论内容。", "start": i, "end": i+1} for i in range(3)]
+        (work / "body.jsonl").write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in body), encoding="utf-8")
+        config._cfg["correction_batch_size"] = size
+        self.server.mode = mode
+        correction.main(work)
+        return [json.loads(x) for x in (work / "body_fixed.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    def test_batch_single_and_fallback(self):
+        self.assertEqual(len(self.run_correction("single", "string_ids", 1)), 3)
+        self.assertEqual(len(self.run_correction("batch", "string_ids", 5)), 3)
+        rows = self.run_correction("fallback", "bad_batch", 5)
+        self.assertEqual([r["id"] for r in rows], [0, 1, 2])
+        self.assertEqual(len(self.run_correction("http_fallback", "batch_http_error", 5)), 3)
+        events = self.events_read()
+        self.assertTrue(any(e["kind"] == "correction_fallback" for e in events))
+        self.assertTrue(any(e["kind"] == "validation_error" for e in events))
+        self.assertTrue(any(e["kind"] == "llm_usage" for e in events))
+
+    def test_title_fallback_and_manual_files(self):
+        self.server.mode = "bad_title"
+        chapter = {"idx": 1, "title": "经过验证的章节", "summary": "章节导读"}
+        self.assertEqual(make_title(chapter), chapter["title"])
+        events = self.events_read()
+        self.assertEqual(sum(e["kind"] == "validation_error" for e in events), 2)
+        self.assertTrue(any(e["kind"] == "title_fallback" and e["reason"] for e in events))
+        work, out = self.path / "work", self.path / "out"
+        work.mkdir()
+        write_json(work / "chapters.json", {"chapters": [dict(chapter, start=0, end=2, start_id=0, end_id=0)],
+                                            "refine_notes": []})
+        (work / "body_fixed.jsonl").write_text('{"id":0,"start":0,"end":2,"text":"字幕"}', encoding="utf-8")
+        stem = "01_" + chapter["title"]
+        folder = out / stem
+        folder.mkdir(parents=True)
+        for suffix, text in ((".srt", "edited subtitles"), ("_标题.txt", "edited title"), (".mp4", "existing video")):
+            (folder / (stem + suffix)).write_text(text, encoding="utf-8")
+        with patch("titles.make_title", side_effect=AssertionError("must preserve edited title")):
+            step5_export.main("video.mp4", work, out)
+        self.assertEqual((folder / (stem + ".srt")).read_text(encoding="utf-8"), "edited subtitles")
+        self.assertEqual((folder / (stem + "_标题.txt")).read_text(encoding="utf-8"), "edited title")
+
+    def test_targets_and_semantic_segmentation(self):
+        self.assertEqual(run.resolve_target({}), [120, 210])
+        self.assertEqual(run.resolve_target({"target": [60, 90]}), [60, 90])
+        self.assertEqual(run.resolve_target({"target": [60, 90]}, 120, 210), [120, 210])
+        self.assertIsNone(run.resolve_target({}, semantic_only=True))
+        self.assertIsNone(run.resolve_target({"target": None}))
+        with self.assertRaises(ValueError):
+            run.resolve_target({}, 120, None)
+        S = [{"id": i, "start": i*4, "end": min(392, (i+1)*4), "text": "这是完整的技术讨论句子。"}
+             for i in range(98)]
+        E = [[1.0, 0.0] if i < 46 else [0.0, 1.0] for i in range(len(S))]
+        selected = segmenter.choose(S, {}, E, 392, target=[120, 210])
+        edges = [0] + [S[k]["start"] for k, _, _ in selected] + [392]
+        self.assertTrue(all(120 <= b-a <= 210 for a, b in zip(edges, edges[1:])), edges)
+        self.assertIn(184, edges)
+        self.assertEqual(segmenter.choose(S[:10], {}, E[:10], 40, target=None), [])
+
+    def test_subtitles_and_alignment(self):
+        text = "使用Codex和HyperFrames连接Claude Code进行AI开发。"
+        lines = step5_export.split_text(text, 8)
+        self.assertEqual("".join(lines).replace(" ", ""), text.replace(" ", ""))
+        for term in ("Codex", "HyperFrames", "Claude", "Code", "AI"):
+            self.assertTrue(any(term in line for line in lines), lines)
+        spans = [{"start": 0, "end": 2, "text": "使用Codex。"}]
+        words = [{"start": .1, "end": .8, "text": "使用"}, {"start": .9, "end": 1.8, "text": "Codex"}]
+        self.assertTrue(subtitles.sentence_words(spans, words)[0])
+        sentence = dict(spans[0], raw="使用Codex。", words=words)
+        self.assertIsNotNone(subtitles.word_clock(sentence))
+        self.assertIsNone(subtitles.word_clock(dict(sentence, text="使用Claude Code。")))
+        corrected = dict(sentence, text="使用Codex！")
+        self.assertIsNotNone(subtitles.word_clock(corrected))
+        long = [{"start": 0, "end": 4, "text": text}, {"start": 3, "end": 6, "text": "后续内容。"}]
+        cues = subtitles.subtitle_cues(long, 0, 5, 8)
+        self.assertTrue(all(0 <= a < b <= 5000 for a, b, _ in cues))
+        self.assertTrue(all(a[1] <= b[0] for a, b in zip(cues, cues[1:])))
+        timed = subtitles.subtitle_cues([sentence], 0, 2, 2)
+        self.assertEqual(timed[0][0], 100)
+
+    def test_performance_units(self):
+        p = performance({"timing": {"ttft_ms": 250, "prefill_tps": 80, "decode_tps": 12},
+                         "x_gateway": {"provider": {"e2e_seconds": 2}}})
+        self.assertEqual((p["ttft_seconds"], p["prefill_tokens_per_second"], p["decode_tokens_per_second"],
+                          p["server_e2e_seconds"]), (.25, 80, 12, 2))
+        self.assertIsNone(performance({"timing": {"e2e_seconds": 2}})["decode_tokens_per_second"])
+
+    def test_verified_legacy_cache_import_and_invalidation(self):
+        source, dest = self.path / "old", self.path / "new"
+        work = source / "_中间文件"
+        work.mkdir(parents=True)
+        video = self.path / "video.bin"
+        video.write_bytes(b"synthetic input")
+        ident = run.identity(video, [120, 210])
+        old = {"format": 1, "video_sha256": ident["video_sha256"], "inference": config.inference_identity(),
+               "sources": cache_migration.LEGACY}
+        write_json(work / "job_state.json", {"identity": old})
+        with wave.open(str(work / "audio.wav"), "wb") as f:
+            f.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            f.writeframes(b"\0\0" * 16000)
+        write_json(work / "segments.json", [[0, 1]])
+        (work / "sentences.jsonl").write_text('{"id":0,"start":0,"end":1,"text":"文本"}\n', encoding="utf-8")
+        write_json(work / "asr_identity.json", digest_data({"video_sha256": ident["video_sha256"],
+                   "asr": cache_migration.scoped(old["inference"], "asr"), "format": 1}))
+        names = ("audio.wav", "segments.json", "sentences.jsonl")
+        write_json(work / "stage_1.json", {"outputs": {n: digest_file(work / n) for n in names}})
+        texts = ["文本"]
+        settings = cache_migration.scoped(old["inference"], "embedding")
+        write_json(work / "embeddings.json", {"identity": digest_data({"version": 2, "texts": texts, "settings": settings}),
+                                               "emb": [[1, 2]]})
+        write_json(work / "stage_4_plan.json", {"outputs": {"embeddings.json": digest_file(work / "embeddings.json")}})
+        target = dest / "_中间文件"
+        result = cache_migration.import_caches(source, target, ident)
+        self.assertIn("复用", result["asr"])
+        with patch("segmenter.FlashRTClient", side_effect=AssertionError("cache should hit")):
+            self.assertEqual(segmenter.embed(texts, target / "embeddings.json"), [[1, 2]])
+        self.assertNotEqual(digest_file(work / "embeddings.json"), digest_file(target / "embeddings.json"))
+        (work / "sentences.jsonl").write_text("tampered", encoding="utf-8")
+        result = cache_migration.import_caches(source, self.path / "other", ident)
+        self.assertIn("哈希", result["asr"])
+        config._cfg["embedding_bundle"] += "-changed"
+        result = cache_migration.import_caches(source, self.path / "other2", run.identity(video, [120, 210]))
+        self.assertIn("重新运行", result["embedding"])
+        with self.assertRaises(ValueError):
+            cache_migration.import_caches(source, self.path / "other3", dict(ident, video_sha256="wrong"))
+
+
+if __name__ == "__main__":
+    unittest.main()

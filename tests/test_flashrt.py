@@ -182,7 +182,8 @@ class FlashRTTests(unittest.TestCase):
         metrics = json.loads((out / "task_metrics.json").read_text(encoding="utf-8"))
         self.assertEqual(metrics["status"], "done")
         self.assertTrue(metrics["resumed"])
-        self.assertIsNone(metrics["llm"]["ttft_seconds"])
+        self.assertEqual(metrics["llm"]["ttft_seconds"], .25)
+        self.assertEqual(metrics["llm"]["decode_tokens_per_second"], 12)
         self.run_cli(video, out, env)
         changed = folder / "changed.mp4"
         changed.write_bytes(video.read_bytes() + b"changed")
