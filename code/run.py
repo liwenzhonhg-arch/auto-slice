@@ -9,6 +9,7 @@ from pathlib import Path
 
 import config
 import envcheck
+from metrics import record
 from state import digest_data, digest_file, write_json
 
 HERE = Path(__file__).resolve().parent
@@ -17,11 +18,26 @@ STAGES = {
     2: ("整理句子", "step2_filter.py", (), ("body.jsonl",)),
     3: ("术语纠错", "step3_correct.py", ("llm",), ("body_fixed.jsonl", "corrections.txt", "glossary.json")),
     4: ("分章 + 导读", "step4_chapters.py", (), ("chapters.json", "embeddings.json", "chapter_plan.json")),
-    5: ("文字稿 + 切视频", "step5_export.py", ("llm",), ()),
+    5: ("文字稿 + 切视频", "step5_export.py", (), ()),
 }
 
 def load_json(path):
     return json.loads(Path(path).read_text(encoding="utf-8"))
+
+def resolve_target(job, minimum=None, maximum=None, semantic_only=False):
+    if (minimum is None) != (maximum is None):
+        raise ValueError("--target-min and --target-max must be supplied together")
+    if semantic_only and minimum is not None:
+        raise ValueError("--semantic-only cannot be combined with duration targets")
+    target = job.get("target", config._cfg["default_target"])
+    if semantic_only:
+        target = None
+    elif minimum is not None:
+        target = [minimum, maximum]
+    if target is not None and (not isinstance(target, list) or len(target) != 2
+            or any(type(x) not in (int, float) for x in target) or not 0 < target[0] < target[1] < float("inf")):
+        raise ValueError("Invalid target duration")
+    return target
 
 def stage_outputs(work, number, video, out):
     if number < 5:
@@ -76,12 +92,28 @@ def execute(cmd, stage):
         raise RuntimeError(f"Stage {stage} exited with code {result.returncode}")
 
 def identity(video, target):
-    sources = ("step1_asr.py", "step2_filter.py", "step3_correct.py", "step4_chapters.py",
-               "step5_export.py", "segmenter.py", "llm.py", "titles.py", "flashrt_client.py",
-               "term_fixes.json")
-    return {"format": 1, "video_sha256": digest_file(video), "target": target,
-            "inference": config.inference_identity(),
-            "sources": {name: digest_file(HERE / name) for name in sources}}
+    from cache_migration import embedding_contract, scoped, symbols
+    settings = config.inference_identity()
+    def sources(*names):
+        return {name: digest_file(HERE / name) for name in names}
+    stages = {}
+    stages["1"] = {"sources": sources("step1_asr.py", "state.py"), "settings": scoped(settings, "asr"),
+                   "client": symbols("flashrt_client.py", ["_json_object", "_multipart",
+                       "FlashRTClient._request", "FlashRTClient.transcribe"]),
+                   "words": symbols("subtitles.py", ["normalized", "sentence_words"])}
+    stages["2"] = {"upstream": digest_data(stages["1"]), "sources": sources("step2_filter.py", "state.py")}
+    stages["3"] = {"upstream": digest_data(stages["2"]),
+                   "sources": sources("step3_correct.py", "term_fixes.json", "llm.py", "flashrt_client.py"),
+                   "settings": scoped(settings, "llm"), "domain": config._cfg["correction_domain"],
+                   "terms": config.correction_terms(), "batch_size": config._cfg["correction_batch_size"],
+                   "retries": [config._cfg["json_retries"], config._cfg["validation_retries"]]}
+    contract = embedding_contract()
+    stages["4"] = {"upstream": digest_data(stages["3"]), "sources": sources("step4_chapters.py", "segmenter.py"),
+                   "embedding_contract": contract, "settings": scoped(settings, "embedding"),
+                   "llm": scoped(settings, "llm"), "target": target}
+    stages["5"] = {"upstream": digest_data(stages["4"]), "sources": sources("step5_export.py", "subtitles.py", "titles.py")}
+    return {"format": 2, "video_sha256": digest_file(video), "target": target, "inference": settings,
+            "stages": stages, "embedding_contract": contract}
 
 def summary(work, video, out, state):
     events_path = work / "metrics.jsonl"
@@ -110,6 +142,14 @@ def summary(work, video, out, state):
     def token_sum(key):
         vals = [e[key] for e in usage if type(e.get(key)) is int]
         return sum(vals) if vals else None
+    def mean(rows, key):
+        vals = [e[key] for e in rows if type(e.get(key)) in (int, float)]
+        return sum(vals) / len(vals) if vals else None
+    server_rtf_rows = [e for e in asr if type(e.get("server_asr_rtf")) in (int, float)]
+    server_audio = sum(e["duration_seconds"] for e in server_rtf_rows)
+    events_by_kind = {}
+    for e in events:
+        events_by_kind[e.get("kind", "unknown")] = events_by_kind.get(e.get("kind", "unknown"), 0) + 1
     embeds = [e for e in events if e.get("kind") == "embedding"]
     outputs = []
     if (work / "chapters.json").exists():
@@ -127,16 +167,23 @@ def summary(work, video, out, state):
                     "audio_extract_seconds": sum(e["elapsed_seconds"] for e in extracts if not e.get("cached")),
                     "new_audio_seconds": duration, "application_seconds": wall,
                     "application_rtf": wall / duration if duration else None,
-                    "server_model_rtf": None},
+                    "server_model_rtf": (sum(e["server_asr_rtf"] * e["duration_seconds"] for e in server_rtf_rows)
+                                         / server_audio if server_audio else None),
+                    "server_e2e_seconds": mean(asr, "server_reported_e2e_seconds")},
             "llm": {"input_tokens": token_sum("input_tokens"), "output_tokens": token_sum("output_tokens"),
                     "requests_by_stage": {str(n): sum(e.get("stage") == str(n) and e.get("service") == "llm" for e in requests)
                                           for n in (3, "4-describe", 5)},
-                    "ttft_seconds": None, "tokens_per_second": None,
-                    "json_errors": sum(e.get("kind") == "json_error" for e in events)},
-            "embedding": embeds,
+                    "ttft_seconds": mean(usage, "ttft_seconds"),
+                    "prefill_tokens_per_second": mean(usage, "prefill_tokens_per_second"),
+                    "decode_tokens_per_second": mean(usage, "decode_tokens_per_second"),
+                    "tokens_per_second": mean(usage, "decode_tokens_per_second"),
+                    "server_e2e_seconds": mean(usage, "server_e2e_seconds"),
+                    "json_errors": events_by_kind.get("json_error", 0),
+                    "validation_errors": events_by_kind.get("validation_error", 0)},
+            "embedding": embeds, "event_counts": events_by_kind,
             "outputs": {"video_count": len(outputs), "video_bytes": sum(p["bytes"] for p in outputs), "videos": outputs},
             "video_events": [e for e in events if e.get("kind") in ("subtitle_export", "video_encode", "vertical")],
-            "metrics_note": "HTTP wall time includes transport. Non-streaming TTFT and decode speed are unavailable. Host model memory is not measured here."}
+            "metrics_note": "HTTP wall time includes transport. Reported server rates are averaged across available responses; null means unavailable. Raw server fields and units are in metrics.jsonl. Host model memory is not measured here."}
     write_json(out / "task_metrics.json", data)
 
 def main(argv=None):
@@ -147,24 +194,29 @@ def main(argv=None):
     parser.add_argument("--stop-after", type=int, choices=range(1, 6), default=5)
     parser.add_argument("--chapter-phase", choices=("all", "plan", "describe"), default="all",
                         help="Run only the embedding plan or LLM description part of stage 4")
+    parser.add_argument("--target-min", type=float, help="Minimum chapter duration in seconds")
+    parser.add_argument("--target-max", type=float, help="Maximum chapter duration in seconds")
+    parser.add_argument("--semantic-only", action="store_true", help="Disable duration targets")
+    parser.add_argument("--reuse-from", type=Path, help="Import verified ASR and embedding caches from an older output directory")
     args = parser.parse_args(argv)
     if args.from_stage > args.stop_after:
         parser.error("--from-stage must not exceed --stop-after")
     if args.chapter_phase != "all" and (args.from_stage != 4 or args.stop_after != 4):
         parser.error("--chapter-phase plan/describe requires --from-stage 4 --stop-after 4")
-    target = None
+    job = {}
     if args.video.lower().endswith(".json"):
         job = load_json(args.video)
         video = Path(job["video"]).resolve()
         out = Path(job["out"]).resolve() if job.get("out") else None
-        target = job.get("target")
     else:
         video = Path(args.video).resolve()
         out = Path(args.out).resolve() if args.out else None
     if not video.is_file():
         raise ValueError("Video does not exist")
-    if target is not None and (not isinstance(target, list) or len(target) != 2 or not 0 < target[0] < target[1]):
-        raise ValueError("Invalid target duration")
+    try:
+        target = resolve_target(job, args.target_min, args.target_max, args.semantic_only)
+    except ValueError as exc:
+        parser.error(str(exc))
     out = out or video.parent / ("输出_" + video.stem)
     work = out / "_中间文件"
     state_path = work / "job_state.json"
@@ -172,13 +224,23 @@ def main(argv=None):
         raise ValueError("Output directory is not empty and has no verified job state; choose a new output directory")
     ident = identity(video, target)
     if state_path.exists():
+        if args.reuse_from:
+            parser.error("--reuse-from requires a new output directory")
         state = load_json(state_path)
         if state.get("identity") != ident:
-            raise ValueError("Input, model configuration or code changed; use a new output directory")
+            old = state.get("identity", {})
+            changed = [k for k, v in ident["stages"].items() if old.get("stages", {}).get(k) != v]
+            raise ValueError("Input, configuration or stages changed (" + ",".join(changed or ["identity"]) +
+                             "); use a new output directory with --reuse-from to import compatible caches")
         state["resumed"] = True
     else:
         state = {"identity": ident, "created": time.time(), "stage_runs": [], "status": "running", "resumed": False}
         work.mkdir(parents=True, exist_ok=True)
+        if args.reuse_from:
+            from cache_migration import import_caches
+            if args.reuse_from.resolve() == out.resolve():
+                parser.error("Cache source and destination must differ")
+            import_caches(args.reuse_from, work, ident)
         write_json(state_path, state)
     write_json(work / "options.json", {"target": target})
     for n in range(1, args.from_stage):
@@ -196,6 +258,7 @@ def main(argv=None):
             name, script, models, _ = STAGES[n]
             print(f"\n=== {n}/5 {name} ===", flush=True)
             if valid_stage(work, n, video, out):
+                record("stage_cache_hit", stage_number=n)
                 print("已完成，跳过。", flush=True)
                 continue
             check_models(models)

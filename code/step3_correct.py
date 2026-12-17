@@ -155,7 +155,7 @@ def main(work):
     with checkpoint.open("a", encoding="utf-8") as f:
         while len(out) < len(prepared):
             batch = prepared[len(out):len(out) + size]
-            while len(batch) > 1 and not fits(correction_prompt(batch, "", [], g["topic"]), SYS):
+            while len(batch) > 1 and not fits(correction_prompt(batch, "", terms, g["topic"]), SYS):
                 batch = batch[:max(1, len(batch) // 2)]
             if len(batch) < min(size, len(prepared) - len(out)):
                 record("correction_budget", batch_size=len(batch), reason="context budget")

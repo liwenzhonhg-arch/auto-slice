@@ -4,13 +4,13 @@
  2) 综合打分 = 语义谷深度 + 停顿加分 + 转折词加分 − 句子没说完的扣分 − 残句扣分；
  3) 按目标章长贪心选点，保证最短章长；过长的章再补切点。
 """
-import json, math, re, time
+import bisect, json, math, re, time
 from pathlib import Path
 
 import config
 from flashrt_client import FlashRTClient, ResponseError, validate_vectors
 from metrics import record
-from state import digest_data, write_json
+from state import digest_data, digest_file, write_json
 WIN = 75.0            # 比较窗口(秒)
 MIN_CHAPTER = 90.0    # 最短章长
 MAX_CHAPTER = 600.0   # 最长章长(超过会补切点)
@@ -35,16 +35,26 @@ def embed(texts, cache=None):
     if not texts or any(not isinstance(t, str) or not t.strip() for t in texts):
         raise ValueError("Embedding inputs must be nonempty text")
     t0 = time.monotonic()
-    identity = digest_data({"version": 2, "texts": texts, "settings": {
-        k: v for k, v in config.inference_identity().items() if k.startswith("embedding_")}})
+    from cache_migration import embedding_contract
+    settings = {k: v for k, v in config.inference_identity().items() if k.startswith("embedding_")}
+    identity = digest_data({"version": 3, "texts": texts, "settings": settings, "contract": embedding_contract()})
     if cache and Path(cache).exists():
         try:
             d = json.loads(Path(cache).read_text(encoding="utf-8"))
-            if isinstance(d, dict) and d.get("identity") == identity:
+            legacy = False
+            manifest = Path(cache).parent / "cache_import.json"
+            if isinstance(d, dict) and manifest.is_file():
+                imported = json.loads(manifest.read_text(encoding="utf-8")).get("legacy_embedding_sha256")
+                legacy = (imported == digest_file(cache) and
+                          d.get("identity") == digest_data({"version": 2, "texts": texts, "settings": settings}))
+            if isinstance(d, dict) and (d.get("identity") == identity or legacy):
                 dim = validate_vectors(d.get("emb"), len(texts))
+                if legacy:
+                    write_json(cache, {"identity": identity, "emb": d["emb"]})
                 record("embedding", texts=len(texts), requests=0, cache_hit=True, dimension=dim,
                        elapsed_seconds=time.monotonic()-t0)
                 return d["emb"]
+            record("cache_miss", cache="embedding", reason="text, model or implementation changed")
         except (ValueError, KeyError, ResponseError):
             print("向量缓存无效，将重新计算。", flush=True)
     out = []
@@ -163,8 +173,38 @@ def choose(S, P, E, total=None, target=None):
             break
         chosen.append(max(inside, key=lambda x: x[1]))
     if target:
-        chosen = rebalance(S, scored, chosen, target[0], target[1])
+        chosen = target_plan(S, scored, chosen, target[0], target[1], total)
     return sorted(chosen)
+
+
+def target_plan(S, scored, chosen, lo, hi, total):
+    """Find a feasible sentence-boundary plan using semantic scores."""
+    candidates = [x for x in scored if not x[2]["frag"] and x[1] >= -1.0]
+    candidates.sort(key=lambda x: S[x[0]]["start"])
+    times = [0.0] + [S[x[0]]["start"] for x in candidates] + [total]
+    best, parent = [-float("inf")] * len(times), [None] * len(times)
+    best[0] = 0.0
+    for j in range(1, len(times)):
+        t = times[j]
+        left = bisect.bisect_left(times, t - hi - 1e-6, 0, j)
+        right = bisect.bisect_right(times, t - lo + 1e-6, left, j)
+        for i in range(left, right):
+            if best[i] == -float("inf"):
+                continue
+            gain = 0 if j == len(times) - 1 else candidates[j - 1][1] - 2.5
+            if best[i] + gain > best[j]:
+                best[j], parent[j] = best[i] + gain, i
+    if parent[-1] is not None:
+        selected, j = [], parent[-1]
+        existing = {c[0] for c in chosen}
+        while j:
+            k, score, parts = candidates[j - 1]
+            selected.append((k, score, dict(parts, forced=k not in existing or score < THRESHOLD)))
+            j = parent[j]
+        return sorted(selected)
+    # Some sentence boundaries cannot satisfy both limits. Preserve the
+    # semantic plan and add the best available boundaries to long chapters.
+    return rebalance(S, scored, chosen, lo, hi)
 
 
 def rebalance(S, scored, chosen, lo, hi):
@@ -173,7 +213,7 @@ def rebalance(S, scored, chosen, lo, hi):
     新切的点 parts['forced']=True，表示是为凑时长切的，话题未必变化。"""
     chosen = sorted(chosen)
     t_first, t_last = S[0]["start"], S[-1]["end"]
-    floor = lo * 0.85
+    floor = lo
 
     def edges():
         return [t_first] + [S[c[0]]["start"] for c in chosen] + [t_last]
@@ -187,7 +227,7 @@ def rebalance(S, scored, chosen, lo, hi):
         best = None
         for k, sc, parts in scored:
             t = S[k]["start"]
-            if not (a + floor <= t <= b - floor) or parts["frag"] or sc < -1.0:
+            if any(c[0] == k for c in chosen) or not (a + floor <= t <= b - floor) or parts["frag"] or sc < -1.0:
                 continue
             v = sc - 3.0 * abs((t - a) / (b - a) - 0.5)
             if best is None or v > best[0]:

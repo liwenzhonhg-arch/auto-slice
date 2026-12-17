@@ -1,0 +1,162 @@
+"""Import verified caches into a new job directory without changing the source."""
+import ast
+import json
+import shutil
+import wave
+from pathlib import Path
+
+import config
+from flashrt_client import validate_vectors
+from metrics import record
+from state import digest_data, digest_file, write_json, write_text
+from subtitles import sentence_words
+
+HERE = Path(__file__).resolve().parent
+LEGACY = {
+    "step1_asr.py": "2a76bc20dfa80bdb3ed0015e4f9a16863446fb5bfa19adc03a612fee224f4d87",
+    "segmenter.py": "b5af3838b4ba04d9cb6915529bac72ec9ea531cd378d1201796ddf02c235e6cd",
+    "flashrt_client.py": "e6e66b7b917f6e4beb4e373d9f94760cdc449f8088cfb59f1a58a4c3b5412d6f",
+}
+
+
+def read(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
+
+
+def symbols(filename, names):
+    tree = ast.parse((HERE / filename).read_text(encoding="utf-8"))
+    found = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            found[node.name] = node
+        elif isinstance(node, ast.ClassDef):
+            for child in node.body:
+                if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    found[node.name + "." + child.name] = child
+    return digest_data({name: ast.dump(found[name], include_attributes=False) for name in names})
+
+
+def embedding_contract():
+    return digest_data({
+        "segmenter": symbols("segmenter.py", ["embed"]),
+        "client": symbols("flashrt_client.py", ["_json_object", "_multipart", "validate_vectors",
+                    "FlashRTClient._request", "FlashRTClient._post", "FlashRTClient.embeddings"]),
+        "format": 2,
+    })
+
+
+def scoped(settings, prefix):
+    return {k: v for k, v in settings.items() if k.startswith(prefix + "_")}
+
+
+def verified_outputs(work, marker, names):
+    p = work / marker
+    if not p.is_file():
+        return False
+    outputs = read(p).get("outputs")
+    return isinstance(outputs, dict) and all((work / name).is_file() and outputs.get(name) == digest_file(work / name)
+                                              for name in names)
+
+
+def restore_words(source, rows):
+    """Rebuild word spans only if legacy chunks reproduce the verified sentences."""
+    chunks = source / "asr_chunks"
+    if not chunks.is_dir():
+        return rows
+    bounds = read(source / "segments.json")
+    manifest = read(source / "asr_identity.json")
+    rebuilt = []
+    for i, (a, b) in enumerate(bounds):
+        chunk = read(chunks / f"{i:06d}.json")
+        if chunk.get("identity") != manifest or chunk.get("bounds") != [a, b]:
+            return rows
+        result = chunk["result"]
+        segments = result["segments"]
+        aligned = sentence_words(segments, result.get("words", []))
+        for seg, words in zip(segments, aligned):
+            row = {"id": len(rebuilt), "start": round(a+seg["start"], 3), "end": round(a+seg["end"], 3),
+                   "text": seg["text"], "timing_source": result["timing_source"]}
+            if words:
+                row["words"] = [dict(w, start=round(a+w["start"], 3), end=round(a+w["end"], 3)) for w in words]
+            rebuilt.append(row)
+    if len(rows) != len(rebuilt) or any(any(a.get(k) != b.get(k) for k in ("id", "start", "end", "text", "timing_source"))
+                                        for a, b in zip(rows, rebuilt)):
+        return rows
+    return rebuilt
+
+
+def import_caches(source_out, work, identity):
+    source = Path(source_out).resolve() / "_中间文件"
+    old = read(source / "job_state.json")["identity"]
+    if old.get("video_sha256") != identity["video_sha256"]:
+        raise ValueError("Cache source video hash differs")
+    version = old.get("format")
+    current = config.inference_identity()
+    if version == 1:
+        settings = old.get("inference", {})
+        hashes = old.get("sources", {})
+        asr_compatible = all(hashes.get(k) == LEGACY[k] for k in ("step1_asr.py", "flashrt_client.py"))
+        emb_compatible = all(hashes.get(k) == LEGACY[k] for k in ("segmenter.py", "flashrt_client.py"))
+    elif version == 2:
+        settings = old.get("inference", {})
+        asr_compatible = old.get("stages", {}).get("1") == identity["stages"]["1"]
+        emb_compatible = old.get("embedding_contract") == identity["embedding_contract"]
+    else:
+        raise ValueError("Unsupported cache source format")
+    report = {}
+    legacy_embedding_sha256 = None
+    names = ("audio.wav", "segments.json", "sentences.jsonl")
+    if not asr_compatible or scoped(settings, "asr") != scoped(current, "asr"):
+        report["asr"] = "重新运行，ASR 实现或模型配置不同"
+    elif not verified_outputs(source, "stage_1.json", names):
+        report["asr"] = "重新运行，阶段产物哈希不匹配或缺失"
+    else:
+        expected = digest_data({"video_sha256": identity["video_sha256"], "asr": scoped(current, "asr"), "format": 1})
+        if read(source / "asr_identity.json") != expected:
+            raise ValueError("ASR cache identity does not match source job")
+        with wave.open(str(source / "audio.wav"), "rb") as wav:
+            if (wav.getnchannels(), wav.getsampwidth(), wav.getframerate()) != (1, 2, 16000) or not wav.getnframes():
+                raise ValueError("Invalid cached audio format")
+            duration = wav.getnframes() / wav.getframerate()
+        rows = [json.loads(line) for line in (source / "sentences.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        if not rows or any(r.get("id") != i or not isinstance(r.get("text"), str) or not r["text"].strip()
+                           or not 0 <= r["start"] < r["end"] <= duration + .01 for i, r in enumerate(rows)):
+            raise ValueError("Invalid cached ASR sentences")
+        bounds = read(source / "segments.json")
+        if not isinstance(bounds, list) or any(not 0 <= a < b <= duration + .01 for a, b in bounds):
+            raise ValueError("Invalid cached ASR segment bounds")
+        if version == 1:
+            try:
+                rows = restore_words(source, rows)
+            except (OSError, ValueError, KeyError, TypeError):
+                pass
+        work.mkdir(parents=True, exist_ok=True)
+        for name in ("audio.wav", "segments.json", "asr_identity.json"):
+            shutil.copy2(source / name, work / name)
+        write_text(work / "sentences.jsonl", "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
+        write_json(work / "stage_1.json", {"outputs": {n: digest_file(work / n) for n in names}})
+        report["asr"] = "已校验并复用"
+    embedding_marker = next((m for m in ("stage_4_plan.json", "stage_4.json")
+                             if verified_outputs(source, m, ("embeddings.json",))), None)
+    if not emb_compatible or scoped(settings, "embedding") != scoped(current, "embedding"):
+        report["embedding"] = "重新运行，向量实现或模型配置不同"
+    elif not embedding_marker:
+        report["embedding"] = "重新运行，缺少通过哈希验证的向量缓存"
+    else:
+        data = read(source / "embeddings.json")
+        vectors = data.get("emb")
+        if not isinstance(data.get("identity"), str) or not isinstance(vectors, list) or not vectors:
+            raise ValueError("Invalid cached embeddings")
+        validate_vectors(vectors, len(vectors))
+        work.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source / "embeddings.json", work / "embeddings.json")
+        if version == 1:
+            legacy_embedding_sha256 = digest_file(work / "embeddings.json")
+        report["embedding"] = "已导入，分章时继续核对纠错文本和模型身份"
+    work.mkdir(parents=True, exist_ok=True)
+    write_json(work / "cache_import.json", {"source_identity_sha256": digest_data(old), "results": report,
+                                           "legacy_embedding_sha256": legacy_embedding_sha256})
+    for kind, reason in report.items():
+        record("cache_import", cache=kind, reason=reason)
+        print(f"缓存 {kind}：{reason}", flush=True)
+    return report

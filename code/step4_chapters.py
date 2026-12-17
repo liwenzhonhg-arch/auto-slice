@@ -9,6 +9,7 @@ from flashrt_client import ResponseError
 from state import digest_data, write_json
 import config
 import segmenter
+from metrics import record
 
 SYS = "你是直播内容编辑，擅长给长直播的章节写标题和导读。只输出JSON。"
 LOW_PAUSE, LOW_SCORE = 0.6, 1.8      # 低于这两个值的切点，在报告里标“低置信度”
@@ -44,7 +45,13 @@ def describe(text, depth=0):
 
 只输出JSON：{{"title":"...","summary":"..."}}"""
     try:
-        r = chat(prompt, SYS)
+        def validate(r):
+            title, summary = r.get("title"), r.get("summary")
+            if (not isinstance(title, str) or not title.strip() or len(title.strip()) > 80
+                    or not isinstance(summary, str) or not summary.strip()):
+                raise ResponseError("Chapter response requires a valid title and summary")
+            return title.strip(), summary.strip()
+        return chat(prompt, SYS, validate=validate, operation="chapter_description")
     except ContextLimitError:
         if depth >= 12 or len(text) < 2:
             raise
@@ -58,10 +65,6 @@ def describe(text, depth=0):
         if len(combined) >= len(text):
             raise ContextLimitError("Chapter summaries do not fit configured context")
         return describe(combined, depth+1)
-    title, summary = r.get("title"), r.get("summary")
-    if not isinstance(title, str) or not title.strip() or not isinstance(summary, str) or not summary.strip():
-        raise ResponseError("Chapter response requires title and summary")
-    return title.strip(), summary.strip()
 
 
 def explain(parts, score):
@@ -85,6 +88,14 @@ def make_plan(work):
     if target:
         print(f"按目标时长分章：每段 {target[0] // 60}～{target[1] / 60:g} 分钟", flush=True)
     chosen = segmenter.choose(S, P, E, total, target=target)
+    warnings = []
+    if target:
+        edges = [0.0] + [S[k]["start"] for k, _, _ in chosen] + [total]
+        for a, b in zip(edges, edges[1:]):
+            if b - a < target[0] - 0.01 or b - a > target[1] + 0.01:
+                warning = {"start": a, "end": b, "reason": "可用句子边界无法满足目标时长或切点置信度限制"}
+                warnings.append(warning)
+                print(f"时长目标未满足 {a:.1f}-{b:.1f}秒：{warning['reason']}", flush=True)
     notes = []
     for k, sc, parts in chosen:
         why = f"得分{sc:.2f}（{explain(parts, sc)}）"
@@ -97,7 +108,8 @@ def make_plan(work):
         notes.append({"refined": S[k]["id"], "pause": round(parts["pause"], 2), "score": round(sc, 2), "reason": why})
         print(f"切点 {tm(S[k]['start'])} 句{S[k]['id']}  {why}", flush=True)
     starts = [0] + [k for k, _, _ in chosen]
-    write_json(work / "chapter_plan.json", {"starts": starts, "notes": notes, "total": total})
+    write_json(work / "chapter_plan.json", {"starts": starts, "notes": notes, "total": total,
+                                           "target": target, "target_warnings": warnings})
     print("分章切点已保存。", flush=True)
 
 def describe_plan(work):
@@ -119,6 +131,7 @@ def describe_plan(work):
             title, summary = desc["title"], desc["summary"]
             if not isinstance(title, str) or not title or not isinstance(summary, str) or not summary:
                 raise ValueError("Invalid chapter description cache")
+            record("chapter_description_cache_hit", chapter=n+1)
         else:
             title, summary = describe(text)
             write_json(cache, {"title": title, "summary": summary})
