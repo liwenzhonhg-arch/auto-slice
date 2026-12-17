@@ -1,6 +1,7 @@
 """Check python-multipart APIs and FastAPI upload route registration."""
 import argparse
 import importlib
+import sys
 
 
 def multipart_module():
@@ -19,8 +20,18 @@ def multipart_module():
     raise RuntimeError("python-multipart unavailable or incorrect: " + "; ".join(errors))
 
 
+def ensure_multipart_compat():
+    """Expose verified python-multipart under the names older FastAPI versions import."""
+    name = multipart_module()
+    if name == "python_multipart":
+        for suffix in ("", ".multipart", ".exceptions"):
+            module = importlib.import_module("python_multipart" + suffix)
+            sys.modules["multipart" + suffix] = module
+    return name
+
+
 def upload_route():
-    multipart_module()
+    ensure_multipart_compat()
     from fastapi import FastAPI, File, UploadFile
 
     app = FastAPI()

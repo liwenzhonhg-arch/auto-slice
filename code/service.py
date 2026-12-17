@@ -15,6 +15,9 @@ from pathlib import Path
 from typing import Optional
 from urllib.parse import urlsplit
 
+from multipart_support import ensure_multipart_compat
+ensure_multipart_compat()
+
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
