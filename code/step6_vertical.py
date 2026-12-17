@@ -10,10 +10,11 @@ r"""竖屏成片：把一个文件夹里的切片视频做成手机竖屏(1080x1
 
 用法: python step6_vertical.py <切片文件夹> [--bg 底图] [--font 标题字体文件] [--subfont 字幕字体文件] [--tcolor #RRGGBB 标题描边色] [--scolor #RRGGBB 字幕描边色] [--tsize 标题字号] [--ssize 字幕字号] [--only 文件名1.mp4|文件名2.mp4] [--logo 片尾mp4]
 """
-import os, re, shutil, subprocess, sys
+import os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
 import config
 from util import tmp_base
+from metrics import record
 
 NL = "\n"
 W, H = 1080, 1920
@@ -23,7 +24,7 @@ SUB_CY = 1370            # 字幕竖直中心
 TITLE_CHARS = 10         # 标题每行字数
 TITLE_SIZE = 92          # 标题字的实际像素大小（1080 宽画面；参照广联达那条，每行约 10 字）
 SUB_SIZE = 72            # 字幕字的实际像素大小（参照广联达那条）
-DEFAULT_FONT = "Microsoft YaHei"
+DEFAULT_FONT = "Microsoft YaHei" if os.name == "nt" else "Noto Sans CJK SC"
 NOWIN = 0x08000000 if sys.platform == "win32" else 0
 
 
@@ -252,9 +253,8 @@ def render(folder, bg=None, font=None, logo=None, only=None, log=print, sub_font
     if not items:
         log("错误：这个文件夹里没有可用的切片（需要 .mp4 + 同名 _标题.txt + 同名 .srt）。")
         return 1
-    tmp = tmp_base(folder) / "vertical"     # 纯英文路径的工作目录(ffmpeg 对中文路径不稳)
-    shutil.rmtree(tmp, ignore_errors=True)
-    tmp.mkdir(parents=True)
+    tmpdir = tempfile.TemporaryDirectory(prefix="vertical-", dir=tmp_base(folder))
+    tmp = Path(tmpdir.name)
     # 底图
     bg = Path(bg) if bg else default_bg()
     if bg and bg.exists():
@@ -301,6 +301,7 @@ def render(folder, bg=None, font=None, logo=None, only=None, log=print, sub_font
         logo_dur = 0.0
     fails = 0
     for n, (mp4, tf, sf) in enumerate(items, 1):
+        started = time.monotonic()
         dur = float(probe(mp4, "format=duration") or 0)
         shutil.copy2(mp4, tmp / "in.mp4")
         title = tf.read_text(encoding="utf-8-sig").strip()
@@ -327,13 +328,16 @@ def render(folder, bg=None, font=None, logo=None, only=None, log=print, sub_font
         r = subprocess.run(cmd, cwd=tmp, capture_output=True, text=True, encoding="utf-8", errors="replace", creationflags=NOWIN)
         if r.returncode != 0:
             fails += 1
+            record("vertical", status="failed", elapsed_seconds=time.monotonic()-started)
             log(f"失败：{mp4.name}：{r.stderr[-300:]}")
             continue
         dst = mp4.with_name(f"{mp4.stem}_竖屏.mp4")
         dst.unlink(missing_ok=True)
         shutil.move(str(tmp / "res.mp4"), str(dst))
+        record("vertical", status="ok", elapsed_seconds=time.monotonic()-started,
+               duration_seconds=dur+logo_dur, bytes=dst.stat().st_size)
         log(f"竖屏完成 ({n}/{len(items)}) {dst.name}")
-    shutil.rmtree(tmp, ignore_errors=True)
+    tmpdir.cleanup()
     log("全部完成，竖屏成片在各切片自己的文件夹里。" if not fails else f"完成，但有 {fails} 个失败。")
     return 1 if fails else 0
 

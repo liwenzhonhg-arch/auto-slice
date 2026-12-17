@@ -1,37 +1,55 @@
-"""步骤1-3：抽音频 -> 按停顿切句 -> Qwen3-ASR 转写，输出句子表 sentences.jsonl
-用法: python step1_asr.py <视频> <工作目录>
-"""
-import json, os, re, subprocess, sys, time
-os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")   # 减少显存碎片
+"""Extract 16 kHz mono audio, split at silence, and transcribe via FlashRT."""
+import array
+import json
+import math
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
+import wave
 from pathlib import Path
-from util import ascii_link, tmp_base
 
 import config
-MODEL = config.asr_model_dir()
-NOISE_DB, MIN_SIL = "-35dB", 0.35      # 静音判定
-MIN_SEG, MAX_SEG = 4.0, 28.0           # 句段目标时长范围(秒)
+from flashrt_client import FlashRTClient, ResponseError
+from metrics import record
+from state import digest_data, digest_file, write_json, write_text
+
+NOISE_DB = config._cfg["asr_noise_db"]
+MIN_SIL = config._cfg["asr_min_silence"]
+MIN_SEG = config._cfg["asr_min_segment"]
+MAX_SEG = config._cfg["asr_max_segment"]
 
 def run(cmd):
     return subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
 
 def extract_audio(video, wav):
-    if not wav.exists():
-        src = ascii_link(video, tmp_base(video))
-        r = run(["ffmpeg", "-y", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", str(wav)])
-        assert wav.exists(), r.stderr[-500:]
+    if wav.exists():
+        return
+    src = video
+    tmp = wav.with_name("audio.partial.wav")
+    r = run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000",
+             "-c:a", "pcm_s16le", str(tmp)])
+    if r.returncode or not tmp.exists():
+        tmp.unlink(missing_ok=True)
+        raise RuntimeError("Audio extraction failed: " + r.stderr[-500:])
+    os.replace(tmp, wav)
 
 def duration(wav):
-    r = run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(wav)])
-    return float(r.stdout.strip())
+    with wave.open(str(wav), "rb") as f:
+        return f.getnframes() / f.getframerate()
 
 def silences(wav):
-    r = run(["ffmpeg", "-i", str(wav), "-af", f"silencedetect=noise={NOISE_DB}:d=0.15", "-f", "null", "-"])
-    s = [float(x) for x in re.findall(r"silence_start: ([\d.\-]+)", r.stderr)]
-    e = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", r.stderr)]
-    return list(zip(s, e))   # 末尾若无 end 会被 zip 丢弃，无妨
+    r = run(["ffmpeg", "-hide_banner", "-i", str(wav), "-af",
+             f"silencedetect=noise={NOISE_DB}dB:d=0.15", "-f", "null", "-"])
+    if r.returncode:
+        raise RuntimeError("Silence detection failed: " + r.stderr[-500:])
+    starts = [float(x) for x in re.findall(r"silence_start: ([\d.\-]+)", r.stderr)]
+    ends = [float(x) for x in re.findall(r"silence_end: ([\d.]+)", r.stderr)]
+    return list(zip(starts, ends))
 
 def build_segments(sil, total):
-    """以静音中点为切点：>=MIN_SIL 的静音为句边界；过短的合并；过长的在内部最长静音处再切。"""
     pad = 0.15
     cuts = [(a, b) for a, b in sil if b - a >= MIN_SIL]
     pieces, cur = [], 0.0
@@ -40,73 +58,199 @@ def build_segments(sil, total):
         cur = max(b - pad, 0.0)
     pieces.append((cur, total))
     pieces = [(a, b) for a, b in pieces if b - a > 0.3]
-    # 合并过短
     merged = []
     for a, b in pieces:
-        if merged and (merged[-1][1] - merged[-1][0] < MIN_SEG) and (b - merged[-1][0] <= MAX_SEG):
+        if merged and merged[-1][1] - merged[-1][0] < MIN_SEG and b - merged[-1][0] <= MAX_SEG:
             merged[-1] = (merged[-1][0], b)
         else:
             merged.append((a, b))
-    # 切分过长
-    inner = sorted((a, b) for a, b in sil if b - a >= 0.15)
+    inner = [(a, b) for a, b in sil if b - a >= 0.15]
     out = []
     for a, b in merged:
         stack = [(a, b)]
         while stack:
             x, y = stack.pop()
             if y - x <= MAX_SEG + 1e-3:
-                out.append((x, y)); continue
-            cand = [(p, q) for p, q in inner if x + 3 < (p + q) / 2 < y - 3]
+                out.append((x, y))
+                continue
+            cand = [(p, q) for p, q in inner if x + 3 < (p + q) / 2 < y - 3
+                    and (p + q) / 2 - x <= MAX_SEG]
             if cand:
-                p, q = max(cand, key=lambda t: min(t[1] - t[0], 1e9) - abs((t[0] + t[1]) / 2 - (x + y) / 2) / 100)
+                p, q = max(cand, key=lambda t: t[1] - t[0] - abs(sum(t) / 2 - (x + y) / 2) / 100)
                 m = (p + q) / 2
             else:
                 m = x + MAX_SEG - 0.01
-            stack += [(m, y), (x, m)]
+            stack.extend([(m, y), (x, m)])
     return sorted(out)
 
-def main():
-    video, work = Path(sys.argv[1]), Path(sys.argv[2])
-    work.mkdir(parents=True, exist_ok=True)
-    wav, out = work / "audio.wav", work / "sentences.jsonl"
-    extract_audio(video, wav)
-    total = duration(wav)
-    segs = build_segments(silences(wav), total)
-    (work / "segments.json").write_text(json.dumps(segs), encoding="utf-8")
-    print(f"音频 {total/60:.1f} 分钟，切成 {len(segs)} 句段", flush=True)
+def write_clip(source, target, start, end):
+    with wave.open(str(source), "rb") as src:
+        if src.getnchannels() != 1 or src.getsampwidth() != 2 or src.getframerate() != 16000:
+            raise ValueError("Expected mono 16 kHz PCM16 WAV")
+        rate = src.getframerate()
+        src.setpos(min(round(start * rate), src.getnframes()))
+        data = src.readframes(max(0, round(end * rate) - round(start * rate)))
+        with wave.open(str(target), "wb") as dst:
+            dst.setparams((1, 2, rate, 0, "NONE", "not compressed"))
+            dst.writeframes(data)
+    samples = array.array("h")
+    samples.frombytes(data)
+    if sys.byteorder != "little":
+        samples.byteswap()
+    return not samples or max(abs(x) for x in samples) < 32768 * 10 ** (NOISE_DB / 20)
 
-    import soundfile as sf, torch
-    from qwen_asr import Qwen3ASRModel
-    audio, sr = sf.read(str(wav), dtype="float32")
-    done = 0
-    if out.exists():
-        done = sum(1 for l in out.read_text(encoding="utf-8").splitlines() if l.strip())
-    dev, dtn, B = config.asr_settings()
-    print(f"识别设备：{dev}，精度：{dtn}，批大小：{B}", flush=True)
-    model = Qwen3ASRModel.from_pretrained(str(MODEL), dtype=getattr(torch, dtn), device_map=dev,
-                                          max_inference_batch_size=B, max_new_tokens=256)
-    t0 = time.time()
-    with out.open("a", encoding="utf-8") as f:
-        for i in range(done, len(segs), B):
-            grp = segs[i:i + B]
-            items = [(audio[int(a*sr):int(b*sr)], sr) for a, b in grp]
+def _span(item, length):
+    if not isinstance(item, dict) or not isinstance(item.get("text", item.get("word")), str):
+        raise ResponseError("Invalid ASR timestamp item")
+    a = item.get("start", item.get("start_time"))
+    b = item.get("end", item.get("end_time"))
+    if (isinstance(a, bool) or isinstance(b, bool) or not isinstance(a, (int, float))
+            or not isinstance(b, (int, float)) or not math.isfinite(a) or not math.isfinite(b)
+            or a < -0.25 or b > length + 0.25 or b < a):
+        raise ResponseError("ASR timestamp outside audio segment")
+    return {"start": max(0.0, a), "end": min(length, b), "text": item.get("text", item.get("word"))}
+
+def parse_transcript(obj, length):
+    text = obj.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise ResponseError("ASR returned no text for non-silent audio")
+    raw_words = obj.get("words") or obj.get("time_stamps") or []
+    if isinstance(raw_words, dict):
+        raw_words = raw_words.get("words", [])
+    if not isinstance(raw_words, list):
+        raise ResponseError("Invalid ASR words")
+    words = [_span(w, length) for w in raw_words]
+    raw_segments = obj.get("segments") or []
+    if not isinstance(raw_segments, list):
+        raise ResponseError("Invalid ASR segments")
+    if raw_segments:
+        spans = [_span(s, length) for s in raw_segments]
+        source = "segment"
+    elif words:
+        # Align punctuation to the word spans without inventing timestamps.
+        spans, cursor, start_char, first, last, aligned = [], 0, 0, None, None, True
+        for word in words:
+            token = word["text"].strip()
+            pos = text.find(token, cursor) if token else -1
+            if pos < 0:
+                aligned = False
+                break
+            if first is None:
+                first = word
+            last = word
+            end = pos + len(token)
+            next_punct = re.match(r"[，。！？!?；;、,.…\s]*", text[end:]).group(0)
+            stop = end + len(next_punct)
+            cursor = end
+            if any(c in next_punct for c in "。！？!?；;…"):
+                spans.append({"start": first["start"], "end": word["end"], "text": text[start_char:stop].strip()})
+                start_char, cursor, first = stop, stop, None
+        if aligned and first is not None and last is not None:
+            spans.append({"start": first["start"], "end": last["end"], "text": text[start_char:].strip()})
+        # Word timestamps are retained even when punctuation cannot be aligned.
+        # Use the known clip boundary for a single sentence if no segments exist.
+        if not aligned or not spans:
+            spans = [{"start": 0.0, "end": length, "text": text}]
+            source = "chunk"
+        else:
+            source = "word"
+    else:
+        spans = [{"start": 0.0, "end": length, "text": text}]
+        source = "chunk"
+    spans = [s for s in spans if s["text"].strip()]
+    if not spans or any(s["end"] <= s["start"] for s in spans):
+        raise ResponseError("ASR returned empty or invalid segments")
+    if any(b["start"] < a["start"] for a, b in zip(spans, spans[1:])):
+        raise ResponseError("ASR segments are out of order")
+    if "".join("".join(s["text"].split()) for s in spans) != "".join(text.split()):
+        raise ResponseError("ASR segments do not cover the transcript text")
+    return {"segments": spans, "words": words, "timing_source": source}
+
+def main(video=None, work=None):
+    if video is None:
+        video, work = Path(sys.argv[1]), Path(sys.argv[2])
+    video, work = Path(video), Path(work)
+    work.mkdir(parents=True, exist_ok=True)
+    identity = digest_data({"video_sha256": digest_file(video), "asr": {
+        k: v for k, v in config.inference_identity().items() if k.startswith("asr_")}, "format": 1})
+    manifest = work / "asr_identity.json"
+    if manifest.exists():
+        if json.loads(manifest.read_text(encoding="utf-8")) != identity:
+            raise ValueError("ASR cache belongs to a different video or model configuration; use a new output directory")
+    else:
+        if any((work / n).exists() for n in ("audio.wav", "segments.json", "sentences.jsonl", "asr_chunks")):
+            raise ValueError("Unverified ASR cache; use a new output directory")
+        write_json(manifest, identity)
+    wav = work / "audio.wav"
+    t = time.monotonic()
+    existed = wav.exists()
+    extract_audio(video, wav)
+    record("audio_extract", elapsed_seconds=time.monotonic() - t, cached=existed)
+    total = duration(wav)
+    probe = run(["ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(video)])
+    try:
+        video_seconds = float(probe.stdout.strip()) if probe.returncode == 0 else None
+    except ValueError:
+        video_seconds = None
+    record("video_input", duration_seconds=video_seconds, bytes=video.stat().st_size)
+    segs_path = work / "segments.json"
+    if segs_path.exists():
+        segs = json.loads(segs_path.read_text(encoding="utf-8"))
+    else:
+        segs = build_segments(silences(wav), total)
+        write_json(segs_path, segs)
+    if not segs and total > 0:
+        segs = [(0.0, total)] if total <= MAX_SEG else [(a, min(a + MAX_SEG, total)) for a in range(0, math.ceil(total), int(MAX_SEG))]
+        write_json(segs_path, segs)
+    print(f"音频 {total/60:.1f} 分钟，切成 {len(segs)} 段", flush=True)
+    record("asr_audio", duration_seconds=total, segments=len(segs))
+    chunks = work / "asr_chunks"
+    chunks.mkdir(exist_ok=True)
+    client, sentences = FlashRTClient(), []
+    for i, (a, b) in enumerate(segs):
+        p = chunks / f"{i:06d}.json"
+        if p.exists():
+            cached = json.loads(p.read_text(encoding="utf-8"))
+            if cached.get("identity") != identity or cached.get("bounds") != [a, b]:
+                raise ValueError("ASR chunk cache identity mismatch")
+            parsed = cached["result"]
+        else:
+            fd, name = tempfile.mkstemp(suffix=".wav", dir=chunks)
+            os.close(fd)
             try:
-                res = model.transcribe(audio=items, language="Chinese", context="")
-            except Exception as e:      # 显存不足：清缓存后一句一句重试
-                if "out of memory" not in str(e).lower():
-                    raise
-                print("  显存不足，清缓存后逐句重试", flush=True)
-                if torch.cuda.is_available(): torch.cuda.empty_cache()
-                res = []
-                for it in items:
-                    res += model.transcribe(audio=[it], language="Chinese", context="")
-            for k, ((a, b), r) in enumerate(zip(grp, res)):
-                f.write(json.dumps({"id": i + k, "start": round(a, 2), "end": round(b, 2), "text": r.text},
-                                   ensure_ascii=False) + "\n")
-            f.flush()
-            if (i // B) % 20 == 0:
-                n = i + len(grp); el = time.time() - t0
-                print(f"进度 {n}/{len(segs)} 已用 {el/60:.1f} 分钟", flush=True)
+                silent = write_clip(wav, name, a, b)
+                if silent:
+                    parsed = {"segments": [], "words": [], "timing_source": "silence"}
+                else:
+                    t = time.monotonic()
+                    obj = client.transcribe(name)
+                    elapsed = time.monotonic() - t
+                    parsed = parse_transcript(obj, b - a)
+                    timing = obj.get("timing") if isinstance(obj.get("timing"), dict) else {}
+                    server_asr = timing.get("asr_s")
+                    if not isinstance(server_asr, (int, float)) or not math.isfinite(server_asr) or server_asr < 0:
+                        server_asr = None
+                    gateway = obj.get("x_gateway") if isinstance(obj.get("x_gateway"), dict) else {}
+                    provider = gateway.get("provider") if isinstance(gateway.get("provider"), dict) else {}
+                    server_wall = provider.get("e2e_seconds")
+                    if not isinstance(server_wall, (int, float)) or not math.isfinite(server_wall) or server_wall < 0:
+                        server_wall = None
+                    record("asr_chunk", duration_seconds=b-a, elapsed_seconds=elapsed,
+                           application_rtf=elapsed/(b-a), server_asr_seconds=server_asr,
+                           server_asr_rtf=server_asr/(b-a) if server_asr is not None else None,
+                           server_reported_e2e_seconds=server_wall,
+                           timing_source=parsed["timing_source"])
+                write_json(p, {"identity": identity, "bounds": [a, b], "result": parsed})
+            finally:
+                Path(name).unlink(missing_ok=True)
+        for item in parsed["segments"]:
+            sentences.append({"id": len(sentences), "start": round(a + item["start"], 3),
+                              "end": round(a + item["end"], 3), "text": item["text"],
+                              "timing_source": parsed["timing_source"]})
+        print(f"进度 {i+1}/{len(segs)}", flush=True)
+    if not sentences:
+        raise ValueError("No speech was found in the input audio")
+    write_text(work / "sentences.jsonl", "".join(json.dumps(s, ensure_ascii=False) + "\n" for s in sentences))
     print("DONE", flush=True)
 
 if __name__ == "__main__":

@@ -1,95 +1,94 @@
-"""统一配置。所有路径/模型名都从这里取；同目录的 config.json 可以覆盖默认值（换电脑时只改它）。
-config.json 示例（只写需要改的项）：
-{
-  "asr_python": "D:\\\\智能切片\\\\runtime\\\\python\\\\python.exe",
-  "asr_model_dir": "D:\\\\智能切片\\\\models\\\\Qwen3-ASR-1.7B",
-  "ollama_exe": "D:\\\\ollama\\\\ollama.exe",
-  "ollama_models": "D:\\\\ollama"
-}
-"""
+"""FlashRT application configuration. Environment variables override config.json."""
 import json
+import os
 from pathlib import Path
+from urllib.parse import urlsplit
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-
 DEFAULTS = {
-    # 装了 Qwen3-ASR 的 Python（里面要有 torch 和 qwen_asr）。留空=按下面顺序自动找
-    "asr_python": "",
-    "asr_model_dir": "",
-    "ollama_exe": "",
-    "ollama_models": "",
-    "ollama_url": "http://localhost:11434",
-    "llm_model": "qwen3:8b",
-    "emb_model": "qwen3-embedding:0.6b",
-    # 语音识别跑在哪：auto = 有 NVIDIA 显卡用显卡，没有就用 CPU；也可写 cuda:0 / cpu
-    "asr_device": "auto",
-    # 精度：auto = 显卡用 bfloat16，CPU 用 float32；也可写 bfloat16 / float16 / float32
-    "asr_dtype": "auto",
-    "asr_batch": 2,
+    "asr_base_url": "http://127.0.0.1:8790",
+    "asr_model": "",
+    "asr_bundle": "",
+    "asr_api_key": "",
+    "llm_base_url": "http://127.0.0.1:8791",
+    "llm_model": "",
+    "llm_bundle": "",
+    "llm_api_key": "",
+    "embedding_base_url": "http://127.0.0.1:8792",
+    "embedding_model": "",
+    "embedding_bundle": "",
+    "embedding_api_key": "",
+    "request_timeout": 600,
+    "http_retries": 2,
+    "json_retries": 1,
+    "llm_max_tokens": 512,
+    "llm_context_limit": 4096,
+    "llm_response_format": "none",
+    "llm_temperature": None,
+    "embedding_batch_size": 8,
+    "embedding_batch_supported": True,
+    "asr_min_segment": 4.0,
+    "asr_max_segment": 28.0,
+    "asr_min_silence": 0.35,
+    "asr_noise_db": -35,
+    "asr_language": "zh",
+    "host": "127.0.0.1",
+    "port": 8000,
+    "api_keys": [],
+    "data_dir": str(ROOT / "data"),
+    "log_dir": str(ROOT / "data" / "logs"),
+    "allowed_input_dirs": [],
+    "default_target": [120, 210],
+    "max_upload_gb": 20,
 }
 
-_cfg = dict(DEFAULTS)
-_f = HERE / "config.json"
-if _f.exists():
-    _cfg.update(json.loads(_f.read_text(encoding="utf-8")))
+def load_config():
+    cfg = dict(DEFAULTS)
+    path = Path(os.environ.get("FLASHRT_CONFIG", HERE / "config.json"))
+    if path.exists():
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError("Configuration must be a JSON object")
+        unknown = set(data) - set(cfg)
+        if unknown:
+            raise ValueError("Unknown configuration keys: " + ", ".join(sorted(unknown)))
+        cfg.update(data)
+    elif "FLASHRT_CONFIG" in os.environ:
+        raise FileNotFoundError("FLASHRT_CONFIG file does not exist")
+    for key, default in DEFAULTS.items():
+        value = os.environ.get("FLASHRT_" + key.upper())
+        if value is not None:
+            cfg[key] = json.loads(value) if isinstance(default, (list, int, float, bool)) or key == "llm_temperature" else value
+    if "SMARTSLICE_API_KEYS" in os.environ and "FLASHRT_API_KEYS" not in os.environ:
+        cfg["api_keys"] = [v.strip() for v in os.environ["SMARTSLICE_API_KEYS"].split(",") if v.strip()]
+    if "SMARTSLICE_DATA" in os.environ and "FLASHRT_DATA_DIR" not in os.environ:
+        cfg["data_dir"] = os.environ["SMARTSLICE_DATA"]
+    for key in ("data_dir", "log_dir"):
+        path = Path(cfg[key]).expanduser()
+        cfg[key] = str((path if path.is_absolute() else ROOT / path).resolve())
+    cfg["allowed_input_dirs"] = [str((Path(p).expanduser() if Path(p).expanduser().is_absolute()
+                                      else ROOT / Path(p).expanduser()).resolve()) for p in cfg["allowed_input_dirs"]]
+    for key in ("asr_base_url", "llm_base_url", "embedding_base_url"):
+        url = urlsplit(cfg[key])
+        if url.scheme not in ("http", "https") or not url.hostname or url.username or url.password or url.query or url.fragment:
+            raise ValueError("Invalid service URL: " + key)
+        cfg[key] = cfg[key].rstrip("/")
+    for key in ("request_timeout", "llm_max_tokens", "llm_context_limit", "embedding_batch_size",
+                "asr_min_segment", "asr_max_segment", "asr_min_silence", "port"):
+        if not isinstance(cfg[key], (int, float)) or cfg[key] <= 0:
+            raise ValueError("Configuration must be positive: " + key)
+    if cfg["asr_max_segment"] < cfg["asr_min_segment"] or cfg["llm_max_tokens"] >= cfg["llm_context_limit"]:
+        raise ValueError("Invalid segment or context limits")
+    if not 0 <= cfg["http_retries"] <= 5 or not 0 <= cfg["json_retries"] <= 3:
+        raise ValueError("Retry limits out of range")
+    if cfg["llm_response_format"] not in ("none", "json_object"):
+        raise ValueError("llm_response_format must be none or json_object")
+    return cfg
 
-# 开发机上的位置，作为最后的兜底（交付时靠 config.json 或 runtime 目录）
-_DEV_ASR = Path(r"D:\gongzuomudu\muduyiliao\asr-eval")
+_cfg = load_config()
 
-
-def _first(paths):
-    for p in paths:
-        if p and Path(p).exists():
-            return Path(p)
-    return None
-
-
-def asr_python():
-    return _first([_cfg["asr_python"], ROOT / "runtime" / "python" / "python.exe",
-                   ROOT / "runtime" / "venv" / "Scripts" / "python.exe",
-                   ROOT / "runtime" / "venv" / "bin" / "python",          # Linux：install_linux.sh 建的环境
-                   ROOT / ".venv" / "bin" / "python",
-                   _DEV_ASR / ".venv" / "Scripts" / "python.exe"])
-
-
-def asr_model_dir():
-    return _first([_cfg["asr_model_dir"], ROOT / "models" / "Qwen3-ASR-1.7B",
-                   _DEV_ASR / "models" / "Qwen3-ASR-1.7B"])
-
-
-def ollama_exe():
-    import os, shutil
-    cands = [_cfg["ollama_exe"], shutil.which("ollama"), "/usr/local/bin/ollama", "/usr/bin/ollama",
-             os.path.expandvars(r"%LOCALAPPDATA%\Programs\Ollama\ollama.exe"), r"D:\ollama\ollama.exe",
-             r"C:\Program Files\Ollama\ollama.exe"]
-    return _first(cands)
-
-
-def asr_settings():
-    """返回 (device, dtype名, batch)。auto 在这里解析，需要 torch，只在装了 torch 的识别环境里调用。"""
-    import torch
-    dev = _cfg["asr_device"]
-    if dev == "auto":
-        dev = "cuda:0" if torch.cuda.is_available() else "cpu"
-    dt = _cfg["asr_dtype"]
-    if dt == "auto":
-        dt = "bfloat16" if dev.startswith("cuda") else "float32"
-    return dev, dt, int(_cfg["asr_batch"])
-
-
-def ollama_models_candidates():
-    """可能放模型的目录：配置 > 环境变量 > ollama.exe 所在目录 > 默认 ~/.ollama/models。
-    只有里面真有 manifests/registry.ollama.ai/library 的才算数。"""
-    import os
-    exe = ollama_exe()
-    c = [_cfg["ollama_models"], os.environ.get("OLLAMA_MODELS"), str(exe.parent) if exe else "",
-         str(Path.home() / ".ollama" / "models")]
-    out = []
-    for p in c:
-        if p and (Path(p) / "manifests" / "registry.ollama.ai" / "library").exists() and p not in out:
-            out.append(p)
-    return out
-
-
-LLM_MODEL, EMB_MODEL, OLLAMA_URL = _cfg["llm_model"], _cfg["emb_model"], _cfg["ollama_url"]
+def inference_identity():
+    """Non-secret settings that can change generated results."""
+    return {k: v for k, v in _cfg.items() if k.startswith(("asr_", "llm_", "embedding_"))
+            and not k.endswith("_api_key")}

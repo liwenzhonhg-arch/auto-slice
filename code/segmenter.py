@@ -4,12 +4,13 @@
  2) 综合打分 = 语义谷深度 + 停顿加分 + 转折词加分 − 句子没说完的扣分 − 残句扣分；
  3) 按目标章长贪心选点，保证最短章长；过长的章再补切点。
 """
-import json, math, re, urllib.request
+import json, math, re, time
 from pathlib import Path
 
 import config
-OLLAMA = config.OLLAMA_URL
-EMB_MODEL = config.EMB_MODEL
+from flashrt_client import FlashRTClient, ResponseError, validate_vectors
+from metrics import record
+from state import digest_data, write_json
 WIN = 75.0            # 比较窗口(秒)
 MIN_CHAPTER = 90.0    # 最短章长
 MAX_CHAPTER = 600.0   # 最长章长(超过会补切点)
@@ -30,24 +31,36 @@ def _norm(t):
 
 
 def embed(texts, cache=None):
-    """取句向量（带本地缓存，文字内容变了缓存自动失效）。"""
-    import hashlib
-    h = hashlib.md5("|#|".join(texts).encode("utf-8")).hexdigest()
+    """Fetch validated vectors, keyed by text and non-secret model settings."""
+    if not texts or any(not isinstance(t, str) or not t.strip() for t in texts):
+        raise ValueError("Embedding inputs must be nonempty text")
+    t0 = time.monotonic()
+    identity = digest_data({"version": 2, "texts": texts, "settings": {
+        k: v for k, v in config.inference_identity().items() if k.startswith("embedding_")}})
     if cache and Path(cache).exists():
         try:
             d = json.loads(Path(cache).read_text(encoding="utf-8"))
-            if isinstance(d, dict) and d.get("hash") == h:
+            if isinstance(d, dict) and d.get("identity") == identity:
+                dim = validate_vectors(d.get("emb"), len(texts))
+                record("embedding", texts=len(texts), requests=0, cache_hit=True, dimension=dim,
+                       elapsed_seconds=time.monotonic()-t0)
                 return d["emb"]
-        except Exception:
-            pass
+        except (ValueError, KeyError, ResponseError):
+            print("向量缓存无效，将重新计算。", flush=True)
     out = []
-    for i in range(0, len(texts), 32):
-        batch = [t if t.strip() else "。" for t in texts[i:i + 32]]
-        req = urllib.request.Request(OLLAMA + "/api/embed", json.dumps({"model": EMB_MODEL, "input": batch}).encode(),
-                                     {"Content-Type": "application/json"})
-        out += json.loads(urllib.request.urlopen(req, timeout=300).read())["embeddings"]
+    batch_size = int(config._cfg["embedding_batch_size"]) if config._cfg["embedding_batch_supported"] else 1
+    client, dim, requests = FlashRTClient(), None, 0
+    for i in range(0, len(texts), batch_size):
+        batch = texts[i:i + batch_size]
+        vectors = client.embeddings(batch, single=not config._cfg["embedding_batch_supported"])
+        dim = validate_vectors(vectors, len(batch), dim)
+        out.extend(vectors)
+        requests += 1
     if cache:
-        Path(cache).write_text(json.dumps({"hash": h, "emb": out}), encoding="utf-8")
+        write_json(cache, {"identity": identity, "emb": out})
+    elapsed = time.monotonic() - t0
+    record("embedding", texts=len(texts), requests=requests, batch_size=batch_size, cache_hit=False,
+           dimension=dim, elapsed_seconds=elapsed, texts_per_second=len(texts)/elapsed if elapsed else None)
     return out
 
 
@@ -116,6 +129,10 @@ MAX_DENSITY = 150.0   # 平均每章至少这么多秒(防止切太碎)
 def choose(S, P, E, total=None, target=None):
     """返回 [(k, score, parts)]，k 为章节起始句的下标(不含第 0 句)。
     按综合分从高到低选，分数不够不选，保证最短章长；过长的章再补切点。"""
+    if not S:
+        raise ValueError("No sentences to segment")
+    if len(S) == 1:
+        return []
     scored = score_gaps(S, P, E)
     total = total or (S[-1]["end"] - S[0]["start"])
     max_n = max(int(total / MAX_DENSITY) - 1, 0)

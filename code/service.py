@@ -7,12 +7,13 @@
         Key 在 config.json 的 "api_keys": ["xxx", ...]，或环境变量 SMARTSLICE_API_KEYS=xxx,yyy 里配置。
         没配 Key 服务拒绝启动（本地调试可设 SMARTSLICE_ALLOW_NO_AUTH=1 跳过）。
 
-设计：  一次只处理一个任务（显存/内存决定的），其余排队。每个任务是一个独立文件夹，
+设计：  一次只处理一个任务，其余排队。每个任务是一个独立文件夹，
         服务重启后会自动把没做完的任务接着做（切片流程本身支持断点续跑）。
 """
-import hmac, json, os, queue, re, shutil, subprocess, sys, threading, time, urllib.request, uuid
+import asyncio, hmac, json, logging, os, queue, re, shutil, signal, subprocess, sys, threading, time, urllib.error, urllib.request, uuid
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlsplit
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
@@ -27,6 +28,35 @@ JOBS.mkdir(parents=True, exist_ok=True)
 ALLOWED_INPUT_DIRS = [Path(p).resolve() for p in config._cfg.get("allowed_input_dirs", [])]
 DEFAULT_TARGET = config._cfg.get("default_target", [120, 210])          # 每段目标时长(秒)，null = 按话题自然分
 MAX_UPLOAD_GB = float(config._cfg.get("max_upload_gb", 20))
+
+def _valid_video_url(url):
+    try:
+        p = urlsplit(url)
+        return p.scheme in ("http", "https") and bool(p.hostname) and not p.username and not p.password
+    except ValueError:
+        return False
+
+class _VideoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not _valid_video_url(newurl):
+            raise HTTPException(400, "视频重定向地址无效")
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+def _download_video(url, dst):
+    if not _valid_video_url(url):
+        raise HTTPException(400, "video_url 只支持无内嵌凭据的 http / https 地址")
+    try:
+        with urllib.request.build_opener(_VideoRedirect).open(url, timeout=30) as response, dst.open("wb") as f:
+            size = 0
+            while chunk := response.read(1 << 20):
+                size += len(chunk)
+                if size > MAX_UPLOAD_GB * 2**30:
+                    raise HTTPException(413, f"文件超过 {MAX_UPLOAD_GB:g}GB")
+                f.write(chunk)
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        if isinstance(exc, urllib.error.HTTPError):
+            exc.close()
+        raise HTTPException(502, "视频下载失败，请检查地址和网络") from None
 
 STEP_NAMES = {1: "语音转写", 2: "整理句子", 3: "术语纠错", 4: "分章+导读", 5: "文字稿+切视频"}
 STEP_PCT = {1: 0, 2: 40, 3: 42, 4: 72, 5: 78}          # 每步开始时的大致进度(%)
@@ -58,6 +88,18 @@ _lock = threading.Lock()
 _q = queue.Queue()
 _procs = {}            # job_id -> 正在跑的子进程
 _cancel = set()
+_stopping = threading.Event()
+
+def _stop_process(p):
+    if p.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", str(p.pid), "/T", "/F"], capture_output=True, timeout=15)
+        else:
+            os.killpg(p.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
 
 
 def jdir(jid):
@@ -107,10 +149,13 @@ def public(job):
 # ---------------------------------------------------------------- 后台执行
 def _run_cmd(jid, cmd, on_line):
     log = (JOBS / jid / "log.txt").open("a", encoding="utf-8")
-    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1",
+               FLASHRT_METRICS_PATH=str(JOBS / jid / "metrics.jsonl"), FLASHRT_STAGE="vertical")
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
-                         errors="replace", env=env, cwd=str(HERE))
+                         errors="replace", env=env, cwd=str(HERE), start_new_session=os.name != "nt")
     _procs[jid] = p
+    if jid in _cancel:
+        _stop_process(p)
     try:
         for line in p.stdout:
             line = line.rstrip()
@@ -179,7 +224,9 @@ def worker():
                 continue
             update(jid, status="running", message="开始处理", error="")
             rc = _do_slice(job) if job["kind"] == "slice" else _do_vertical(job)
-            if jid in _cancel:
+            if _stopping.is_set():
+                update(jid, status="queued", message="服务停止，等待恢复")
+            elif jid in _cancel:
                 update(jid, status="cancelled", message="已取消")
             elif rc == 0:
                 update(jid, status="done", progress=100, message="完成")
@@ -191,10 +238,13 @@ def worker():
                 update(jid, status="failed", message="失败", error=repr(e))
             except Exception:
                 pass
+        finally:
+            _q.task_done()
 
 
 @app.on_event("startup")
 def _startup():
+    _stopping.clear()
     for d in sorted(JOBS.iterdir()):          # 重启后：没做完的任务接着做
         try:
             job = json.loads((d / "job.json").read_text(encoding="utf-8"))
@@ -204,6 +254,14 @@ def _startup():
             update(job["id"], status="queued", message="服务重启，重新排队（会从断点继续）")
             _q.put(job["id"])
     threading.Thread(target=worker, daemon=True).start()
+
+@app.on_event("shutdown")
+def _shutdown():
+    # Stop only child processes started by this application. Running jobs
+    # remain recoverable when the service starts again.
+    _stopping.set()
+    for p in list(_procs.values()):
+        _stop_process(p)
 
 
 # ---------------------------------------------------------------- 接口：任务
@@ -226,8 +284,14 @@ async def create_job(file: Optional[UploadFile] = File(None, description="视频
                      name: Optional[str] = Form(None, description="任务名（可选）")):
     if sum(x is not None for x in (file, video_path, video_url)) != 1:
         raise HTTPException(400, "file / video_path / video_url 三选一")
+    if video_url is not None and not _valid_video_url(video_url):
+        raise HTTPException(400, "video_url 只支持无内嵌凭据的 http / https 地址")
     tgt = _parse_target(target)
-    job = new_job("slice", name or (file.filename if file else (video_path or video_url)), {"target": tgt})
+    source_name = (file.filename if file else Path(video_path).name if video_path is not None
+                   else Path(urlsplit(video_url).path).name or "video")
+    job = new_job("slice", name or source_name, {"target": tgt})
+    job["status"] = "uploading"
+    save(job)
     jid, d = job["id"], JOBS / job["id"]
     try:
         if file is not None:
@@ -239,7 +303,7 @@ async def create_job(file: Optional[UploadFile] = File(None, description="视频
                     if n > MAX_UPLOAD_GB * 2 ** 30:
                         raise HTTPException(413, f"文件超过 {MAX_UPLOAD_GB:g}GB")
                     f.write(chunk)
-        elif video_path:
+        elif video_path is not None:
             src = Path(video_path).resolve()
             if not any(src == a or a in src.parents for a in ALLOWED_INPUT_DIRS):
                 raise HTTPException(403, "这个路径不在允许读取的目录里（config.json 的 allowed_input_dirs）")
@@ -247,14 +311,15 @@ async def create_job(file: Optional[UploadFile] = File(None, description="视频
                 raise HTTPException(400, "文件不存在")
             dst = src                                   # 直接读原文件，不复制
         else:
-            if not re.match(r"https?://", video_url):
-                raise HTTPException(400, "video_url 只支持 http / https")
-            dst = d / ("input" + (Path(video_url.split("?")[0]).suffix.lower()[:8] or ".mp4"))
-            urllib.request.urlretrieve(video_url, dst)
+            if not _valid_video_url(video_url):
+                raise HTTPException(400, "video_url 只支持无内嵌凭据的 http / https 地址")
+            dst = d / ("input" + (Path(urlsplit(video_url).path).suffix.lower()[:8] or ".mp4"))
+            await asyncio.to_thread(_download_video, video_url, dst)
     except Exception:
         shutil.rmtree(d, ignore_errors=True)
         raise
     job["params"]["video"] = str(dst)
+    job["status"] = "queued"
     save(job)
     _q.put(jid)
     return public(job)
@@ -285,14 +350,24 @@ def cancel(jid: str):
     _cancel.add(jid)
     p = _procs.get(jid)
     if p:
-        p.terminate()
+        _stop_process(p)
     return public(update(jid, status="cancelled", message="已取消"))
+
+@app.post("/v1/jobs/{jid}/resume", dependencies=[Depends(auth)], summary="恢复失败或取消的任务")
+def resume(jid: str):
+    job = load(jid)
+    if job["status"] not in ("failed", "cancelled") or jid in _procs:
+        raise HTTPException(409, "仅可恢复已停止的失败或取消任务")
+    _cancel.discard(jid)
+    job = update(jid, status="queued", message="等待恢复", error="")
+    _q.put(jid)
+    return public(job)
 
 
 @app.delete("/v1/jobs/{jid}", dependencies=[Depends(auth)], summary="删除任务及其全部文件")
 def delete(jid: str):
     job = load(jid)
-    if job["status"] == "running":
+    if job["status"] == "running" or jid in _procs:
         raise HTTPException(409, "任务正在运行，请先取消")
     shutil.rmtree(JOBS / jid, ignore_errors=True)
     return {"deleted": jid}
@@ -313,7 +388,8 @@ def _out(jid):
 
 
 def _chapter_dirs(out):
-    return {int(d.name[:2]): d for d in out.iterdir() if d.is_dir() and re.match(r"\d\d_", d.name)} if out.exists() else {}
+    return {int(d.name.split("_", 1)[0]): d for d in out.iterdir()
+            if d.is_dir() and re.match(r"\d{2,}_", d.name)} if out.exists() else {}
 
 
 def _read(p, default=""):
@@ -417,7 +493,7 @@ def healthz():
     return {"ok": True}
 
 
-@app.get("/v1/health", dependencies=[Depends(auth)], summary="环境检查（显卡/内存/模型/ffmpeg/Ollama 是否齐全）")
+@app.get("/v1/health", dependencies=[Depends(auth)], summary="检查应用和 FlashRT 服务")
 def health():
     rs = envcheck.check_all()
     return {"ok": not any(r[0] == "bad" for r in rs), "checks": [{"status": s, "item": n, "message": m} for s, n, m in rs],
@@ -428,4 +504,11 @@ if __name__ == "__main__":
     import uvicorn
     if not _keys() and os.environ.get("SMARTSLICE_ALLOW_NO_AUTH") != "1":
         sys.exit("没有配置 API Key：在 config.json 里写 \"api_keys\": [\"你的Key\"]，或设置环境变量 SMARTSLICE_API_KEYS。")
-    uvicorn.run(app, host=config._cfg.get("host", "0.0.0.0"), port=int(config._cfg.get("port", 8000)))
+    if not _keys() and config._cfg["host"] not in ("127.0.0.1", "localhost", "::1"):
+        sys.exit("无鉴权模式仅允许监听本机地址。")
+    log_dir = Path(config._cfg["log_dir"])
+    log_dir.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(filename=log_dir / "service.log", level=logging.INFO,
+                        format="%(asctime)s %(levelname)s %(message)s")
+    logging.info("Starting Auto-Slice on %s:%s", config._cfg["host"], config._cfg["port"])
+    uvicorn.run(app, host=config._cfg["host"], port=int(config._cfg["port"]))

@@ -1,102 +1,251 @@
-"""一键运行：给一个视频，输出按话题切好的章节视频(+字幕+导读+复核报告)。
-用法:
-    python run.py <视频文件> [输出目录]
-    python run.py <任务文件.json>        # 内容 {"video": "...", "out": "..."}，用来避开部分终端传中文路径乱码
-输出目录默认为 视频所在目录下的“输出_<视频名>”；中间文件放在 输出目录\\_中间文件。
-"""
-import json, subprocess, sys, time, urllib.request
+"""Run the five business stages with content-verified checkpoints."""
+import argparse
+import json
+import os
+import subprocess
+import sys
+import time
 from pathlib import Path
-import config, envcheck
+
+import config
+import envcheck
+from state import digest_data, digest_file, write_json
 
 HERE = Path(__file__).resolve().parent
-OLLAMA, LLM_MODEL = config.OLLAMA_URL, config.LLM_MODEL
+STAGES = {
+    1: ("语音转写", "step1_asr.py", ("asr",), ("audio.wav", "segments.json", "sentences.jsonl")),
+    2: ("整理句子", "step2_filter.py", (), ("body.jsonl",)),
+    3: ("术语纠错", "step3_correct.py", ("llm",), ("body_fixed.jsonl", "corrections.txt", "glossary.json")),
+    4: ("分章 + 导读", "step4_chapters.py", (), ("chapters.json", "embeddings.json", "chapter_plan.json")),
+    5: ("文字稿 + 切视频", "step5_export.py", ("llm",), ()),
+}
 
+def load_json(path):
+    return json.loads(Path(path).read_text(encoding="utf-8"))
 
-def die(msg):
-    print("错误：" + msg, flush=True)
-    sys.exit(1)
+def stage_outputs(work, number, video, out):
+    if number < 5:
+        return [work / name for name in STAGES[number][3]]
+    chapters = load_json(work / "chapters.json")["chapters"]
+    files = [out / "复核报告.md"]
+    for c in chapters:
+        from step5_export import safe
+        stem = f"{c['idx']:02d}_{safe(c['title'])}"
+        folder = out / stem
+        files.extend(folder / (stem + suffix) for suffix in (".mp4", ".srt", "_标题.txt", "_导读.txt"))
+    return files
 
+def hashes(paths):
+    if not all(p.is_file() for p in paths):
+        return None
+    return {str(p.name): digest_file(p) for p in paths}
 
-def preflight():
-    rs = envcheck.check_all()
-    for st, name, msg in rs:
-        if st == "bad" and name != "分章模型":      # 分章模型等 Ollama 启动后再查
-            die(f"{name}：{msg}")
-        if st == "warn" and name in ("显存占用", "内存"):
-            print(f"提示：{name}：{msg}", flush=True)
-    print("正在准备分章模型服务(Ollama)……", flush=True)
-    have = envcheck.ensure_ollama(lambda m: print(m, flush=True))
-    if have is None:
-        die("Ollama 启动失败。请手动打开 Ollama 后重试。")
-    miss = [x for x in (config.LLM_MODEL, config.EMB_MODEL) if x not in have]
-    if miss:
-        die("Ollama 里缺少模型：" + "、".join(miss) + "。请执行：" + " ; ".join(f"ollama pull {m}" for m in miss))
+def valid_stage(work, number, video, out):
+    marker = work / f"stage_{number}.json"
+    if not marker.exists():
+        return False
+    try:
+        stored = load_json(marker)
+        paths = stage_outputs(work, number, video, out)
+        if number == 5:
+            # User-editable captions and titles may change after export.
+            return all(p.is_file() and (p.stat().st_size > 0 or p.suffix == ".txt") for p in paths)
+        return hashes(paths) == stored["outputs"] and stored["outputs"] is not None
+    except (ValueError, OSError, KeyError):
+        return False
 
+def valid_plan(work):
+    marker = work / "stage_4_plan.json"
+    try:
+        outputs = hashes([work / "embeddings.json", work / "chapter_plan.json"])
+        return marker.exists() and outputs is not None and load_json(marker)["outputs"] == outputs
+    except (ValueError, OSError, KeyError):
+        return False
 
-def unload_llm():
-    """转写要用约 7GB 显存，先让 Ollama 把模型从显存里卸下来(不是删除，下次用会自动重新加载)。"""
-    if config._cfg["asr_device"] == "cpu" or envcheck.gpu_info() is None:
-        return              # 识别不用显卡(CPU 模式)：不用腾显存，也省得来回重新加载模型
-    for m in (LLM_MODEL, config.EMB_MODEL):
-        try:
-            req = urllib.request.Request(OLLAMA + "/api/generate", json.dumps({"model": m, "keep_alive": 0}).encode(),
-                                         {"Content-Type": "application/json"})
-            urllib.request.urlopen(req, timeout=30).read()
-        except Exception:
-            pass
+def check_models(models):
+    for kind in models:
+        status, _, msg = envcheck.check_model(kind)
+        print(f"[{status}] {kind}: {msg}", flush=True)
+        if status == "bad":
+            raise RuntimeError(msg)
 
+def execute(cmd, stage):
+    env = dict(os.environ, FLASHRT_STAGE=str(stage), PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+    result = subprocess.run(cmd, env=env)
+    if result.returncode:
+        raise RuntimeError(f"Stage {stage} exited with code {result.returncode}")
 
-def step(name, cmd):
-    print(f"\n=== {name} ===", flush=True)
-    t = time.time()
-    r = subprocess.run(cmd)
-    if r.returncode != 0:
-        die(f"“{name}”失败（退出码 {r.returncode}）。已完成的部分保留在输出目录的 _中间文件 里，重新运行会从断点继续。")
-    print(f"（{name} 用时 {time.time() - t:.0f} 秒）", flush=True)
+def identity(video, target):
+    sources = ("step1_asr.py", "step2_filter.py", "step3_correct.py", "step4_chapters.py",
+               "step5_export.py", "segmenter.py", "llm.py", "titles.py", "flashrt_client.py",
+               "term_fixes.json")
+    return {"format": 1, "video_sha256": digest_file(video), "target": target,
+            "inference": config.inference_identity(),
+            "sources": {name: digest_file(HERE / name) for name in sources}}
 
+def summary(work, video, out, state):
+    events_path = work / "metrics.jsonl"
+    events = []
+    if events_path.exists():
+        for line in events_path.read_text(encoding="utf-8").splitlines():
+            try:
+                events.append(json.loads(line))
+            except ValueError:
+                continue
+    requests = [e for e in events if e.get("kind") == "http" and e.get("endpoint") != "/v1/models"
+                and e.get("endpoint") != "/v1/audio/spec"]
+    stats = {}
+    for kind in ("asr", "llm", "embedding"):
+        rows = [e for e in requests if e.get("service") == kind]
+        stats[kind] = {"http_attempts": len(rows), "failed_attempts": sum(e["status"] != "ok" for e in rows),
+                       "retries": sum(e["attempt"] > 1 for e in rows),
+                       "http_seconds": sum(e["elapsed_seconds"] for e in rows)}
+    asr = [e for e in events if e.get("kind") == "asr_chunk"]
+    audio = [e for e in events if e.get("kind") == "asr_audio"]
+    video_events = [e for e in events if e.get("kind") == "video_input"]
+    extracts = [e for e in events if e.get("kind") == "audio_extract"]
+    duration = sum(e["duration_seconds"] for e in asr)
+    wall = sum(e["elapsed_seconds"] for e in asr)
+    usage = [e for e in events if e.get("kind") == "llm_usage"]
+    def token_sum(key):
+        vals = [e[key] for e in usage if type(e.get(key)) is int]
+        return sum(vals) if vals else None
+    embeds = [e for e in events if e.get("kind") == "embedding"]
+    outputs = []
+    if (work / "chapters.json").exists():
+        for p in stage_outputs(work, 5, video, out):
+            if p.suffix == ".mp4" and p.is_file():
+                outputs.append({"file": str(p.relative_to(out)), "bytes": p.stat().st_size})
+    data = {"status": state["status"], "failed_stage": state.get("failed_stage"),
+            "video": {"name": video.name, "bytes": video.stat().st_size, "sha256": state["identity"]["video_sha256"],
+                      "duration_seconds": video_events[-1].get("duration_seconds") if video_events else None},
+            "models": {k: config._cfg[k + "_model"] for k in ("asr", "llm", "embedding")},
+            "stage_runs": state["stage_runs"], "active_seconds": sum(r["seconds"] for r in state["stage_runs"]),
+            "resumed": state.get("resumed", False), "requests": stats,
+            "asr": {"audio_seconds": audio[-1].get("duration_seconds") if audio else None,
+                    "segments": audio[-1].get("segments") if audio else None,
+                    "audio_extract_seconds": sum(e["elapsed_seconds"] for e in extracts if not e.get("cached")),
+                    "new_audio_seconds": duration, "application_seconds": wall,
+                    "application_rtf": wall / duration if duration else None,
+                    "server_model_rtf": None},
+            "llm": {"input_tokens": token_sum("input_tokens"), "output_tokens": token_sum("output_tokens"),
+                    "requests_by_stage": {str(n): sum(e.get("stage") == str(n) and e.get("service") == "llm" for e in requests)
+                                          for n in (3, "4-describe", 5)},
+                    "ttft_seconds": None, "tokens_per_second": None,
+                    "json_errors": sum(e.get("kind") == "json_error" for e in events)},
+            "embedding": embeds,
+            "outputs": {"video_count": len(outputs), "video_bytes": sum(p["bytes"] for p in outputs), "videos": outputs},
+            "video_events": [e for e in events if e.get("kind") in ("subtitle_export", "video_encode", "vertical")],
+            "metrics_note": "HTTP wall time includes transport. Non-streaming TTFT and decode speed are unavailable. Host model memory is not measured here."}
+    write_json(out / "task_metrics.json", data)
 
-def main():
-    a = sys.argv[1:]
-    if not a:
-        die(__doc__)
-    if a[0].lower().endswith(".json"):
-        j = json.loads(Path(a[0]).read_text(encoding="utf-8"))
-        video, out = Path(j["video"]), Path(j["out"]) if j.get("out") else None
-        target = j.get("target")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("video", help="Video path or a JSON job file")
+    parser.add_argument("out", nargs="?")
+    parser.add_argument("--from-stage", type=int, choices=range(1, 6), default=1)
+    parser.add_argument("--stop-after", type=int, choices=range(1, 6), default=5)
+    parser.add_argument("--chapter-phase", choices=("all", "plan", "describe"), default="all",
+                        help="Run only the embedding plan or LLM description part of stage 4")
+    args = parser.parse_args(argv)
+    if args.from_stage > args.stop_after:
+        parser.error("--from-stage must not exceed --stop-after")
+    if args.chapter_phase != "all" and (args.from_stage != 4 or args.stop_after != 4):
+        parser.error("--chapter-phase plan/describe requires --from-stage 4 --stop-after 4")
+    target = None
+    if args.video.lower().endswith(".json"):
+        job = load_json(args.video)
+        video = Path(job["video"]).resolve()
+        out = Path(job["out"]).resolve() if job.get("out") else None
+        target = job.get("target")
     else:
-        video, out = Path(a[0]), (Path(a[1]) if len(a) > 1 else None)
-        target = None
-    if not video.exists():
-        die(f"视频不存在：{video}")
-    out = out or video.parent / f"输出_{video.stem}"
+        video = Path(args.video).resolve()
+        out = Path(args.out).resolve() if args.out else None
+    if not video.is_file():
+        raise ValueError("Video does not exist")
+    if target is not None and (not isinstance(target, list) or len(target) != 2 or not 0 < target[0] < target[1]):
+        raise ValueError("Invalid target duration")
+    out = out or video.parent / ("输出_" + video.stem)
     work = out / "_中间文件"
-    work.mkdir(parents=True, exist_ok=True)
-    (work / "options.json").write_text(json.dumps({"target": target}), encoding="utf-8")   # 分章用：每段目标时长(秒)，None=按话题自然分
-    preflight()
-    py, asr_py, w = sys.executable, str(config.asr_python()), str(work)
-
-    seg_f, sen_f = work / "segments.json", work / "sentences.jsonl"
-    done = (seg_f.exists() and sen_f.exists() and
-            len([l for l in sen_f.read_text(encoding="utf-8").splitlines() if l.strip()]) == len(json.loads(seg_f.read_text(encoding="utf-8"))))
-    if done:
-        print("\n=== 1/5 语音转写 ===\n语音转写已完成，跳过。", flush=True)
+    state_path = work / "job_state.json"
+    if out.exists() and not state_path.exists() and any(out.iterdir()):
+        raise ValueError("Output directory is not empty and has no verified job state; choose a new output directory")
+    ident = identity(video, target)
+    if state_path.exists():
+        state = load_json(state_path)
+        if state.get("identity") != ident:
+            raise ValueError("Input, model configuration or code changed; use a new output directory")
+        state["resumed"] = True
     else:
-        print("\n=== 1/5 语音转写 ===", flush=True)
-        unload_llm()
-        for attempt in range(1, 4):      # 显存偶尔会爆；转写支持断点续跑，崩了就自动重来(最多3次)
-            r = subprocess.run([asr_py, str(HERE / "step1_asr.py"), str(video), w])
-            if r.returncode == 0:
-                break
-            print(f"转写异常退出（第{attempt}次），自动从断点重试……", flush=True)
-            unload_llm(); time.sleep(5)
-        else:
-            die("语音转写连续失败3次，多半是显存不足。请关闭占用显卡的程序（浏览器、游戏、其他AI软件）后重试。")
-    step("2/5 整理句子", [py, str(HERE / "step2_filter.py"), w])
-    step("3/5 术语纠错", [py, str(HERE / "step3_correct.py"), w])
-    step("4/5 分章 + 导读", [py, str(HERE / "step4_chapters.py"), w])
-    step("5/5 文字稿 + 切视频", [py, str(HERE / "step5_export.py"), str(video), w, str(out)])
-    print(f"\n全部完成。成品在：{out}\n请先看“复核报告.md”，有 ⚠ 的切点需要人工确认。", flush=True)
-
+        state = {"identity": ident, "created": time.time(), "stage_runs": [], "status": "running", "resumed": False}
+        work.mkdir(parents=True, exist_ok=True)
+        write_json(state_path, state)
+    write_json(work / "options.json", {"target": target})
+    for n in range(1, args.from_stage):
+        if not valid_stage(work, n, video, out):
+            raise ValueError(f"Stage {n} is incomplete; resume from that stage")
+    local_checks = envcheck.check_all(models=())
+    bad = [(n, m) for s, n, m in local_checks if s == "bad"]
+    if bad:
+        raise RuntimeError("Application checks failed: " + str(bad))
+    state["status"], state["failed_stage"] = "running", None
+    write_json(state_path, state)
+    os.environ["FLASHRT_METRICS_PATH"] = str(work / "metrics.jsonl")
+    try:
+        for n in range(args.from_stage, args.stop_after + 1):
+            name, script, models, _ = STAGES[n]
+            print(f"\n=== {n}/5 {name} ===", flush=True)
+            if valid_stage(work, n, video, out):
+                print("已完成，跳过。", flush=True)
+                continue
+            check_models(models)
+            cmd = [sys.executable, str(HERE / script)]
+            cmd += [str(video), str(work)] if n == 1 else ([str(video), str(work), str(out)] if n == 5 else [str(work)])
+            start = time.monotonic()
+            try:
+                if n == 4:
+                    if not valid_plan(work):
+                        if args.chapter_phase == "describe":
+                            raise ValueError("Chapter plan is incomplete; run the plan phase first")
+                        check_models(("embedding",))
+                        execute(cmd + ["plan"], "4-plan")
+                        plan_hashes = hashes([work / "embeddings.json", work / "chapter_plan.json"])
+                        if plan_hashes is None:
+                            raise RuntimeError("Chapter plan is incomplete")
+                        write_json(work / "stage_4_plan.json", {"outputs": plan_hashes})
+                    if args.chapter_phase == "plan":
+                        status = "done"
+                        break
+                    check_models(("llm",))
+                    execute(cmd + ["describe"], "4-describe")
+                else:
+                    execute(cmd, n)
+                paths = stage_outputs(work, n, video, out)
+                output_hashes = hashes(paths) if n < 5 else None
+                if n < 5 and output_hashes is None or n == 5 and not all(p.is_file() for p in paths):
+                    raise RuntimeError(f"{name} did not produce all required files")
+                write_json(work / f"stage_{n}.json", {"outputs": output_hashes})
+                status = "done"
+            except BaseException:
+                status = "failed"
+                raise
+            finally:
+                state["stage_runs"].append({"stage": n, "name": name, "seconds": time.monotonic()-start, "status": status})
+                write_json(state_path, state)
+            print(f"（{name} 用时 {time.monotonic()-start:.1f} 秒）", flush=True)
+        state["status"] = "done" if args.stop_after == 5 else "paused"
+        print("全部完成 ->" if state["status"] == "done" else "已停在阶段边界 ->", out, flush=True)
+    except BaseException as exc:
+        state["status"], state["failed_stage"] = "failed", n if "n" in locals() else None
+        print(f"失败：{type(exc).__name__}: {exc}。修复后使用相同输入和输出目录重试。", flush=True)
+        raise
+    finally:
+        write_json(state_path, state)
+        summary(work, video, out, state)
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except (ValueError, RuntimeError, OSError) as exc:
+        print("错误：" + str(exc), file=sys.stderr, flush=True)
+        sys.exit(1)

@@ -1,10 +1,13 @@
 """步骤4：分章 + 标题导读。输入 body_fixed.jsonl，输出 chapters.json
 切点由 segmenter.py 决定（语义向量 + 真实停顿 + 转折词 + 句子完整性，确定性算法，可复现）；
-大模型(qwen3:8b)只负责给每一章写标题和导读，不参与决定切点。
+大模型只负责给每一章写标题和导读，不参与决定切点。
 """
 import json, sys
 from pathlib import Path
-from llm import chat
+from llm import chat, ContextLimitError
+from flashrt_client import ResponseError
+from state import digest_data, write_json
+import config
 import segmenter
 
 SYS = "你是直播内容编辑，擅长给长直播的章节写标题和导读。只输出JSON。"
@@ -29,8 +32,8 @@ def pauses(S, wav):
     return out
 
 
-def describe(text):
-    r = chat(f"""下面是一场直播/会议中的一个章节的文字稿（语音识别结果，个别专业词可能有错字）。
+def describe(text, depth=0):
+    prompt = f"""下面是一场直播/会议中的一个章节的文字稿（语音识别结果，个别专业词可能有错字）。
 这一章可能是主持人开场、嘉宾介绍、串场、专家演讲、提问问答或宣传片，请如实概括它是什么内容；如果文字稿几乎没有实质语言内容（如只有“啊”），就如实写“片头/背景音乐/等待画面”之类。
 请用中文给出：
 - title：章节标题，不超过20个字，概括这一章讲了什么；
@@ -39,8 +42,26 @@ def describe(text):
 文字稿：
 {text}
 
-只输出JSON：{{"title":"...","summary":"..."}}""", SYS, num_ctx=8192)
-    return r.get("title", ""), r.get("summary", "")
+只输出JSON：{{"title":"...","summary":"..."}}"""
+    try:
+        r = chat(prompt, SYS)
+    except ContextLimitError:
+        if depth >= 12 or len(text) < 2:
+            raise
+        # Summarize bounded portions, then use the same business prompt on
+        # their summaries. Never silently discard the end of a chapter.
+        mid = len(text) // 2
+        boundaries = [i + 1 for i, ch in enumerate(text) if ch in "。！？!?；;" and len(text)//4 <= i < 3*len(text)//4]
+        cut = min(boundaries, key=lambda i: abs(i-mid)) if boundaries else mid
+        a, b = describe(text[:cut], depth+1), describe(text[cut:], depth+1)
+        combined = "\n".join((a[0], a[1], b[0], b[1]))
+        if len(combined) >= len(text):
+            raise ContextLimitError("Chapter summaries do not fit configured context")
+        return describe(combined, depth+1)
+    title, summary = r.get("title"), r.get("summary")
+    if not isinstance(title, str) or not title.strip() or not isinstance(summary, str) or not summary.strip():
+        raise ResponseError("Chapter response requires title and summary")
+    return title.strip(), summary.strip()
 
 
 def explain(parts, score):
@@ -52,7 +73,7 @@ def explain(parts, score):
     return "；".join(bits) or "综合得分较高"
 
 
-def main(work):
+def make_plan(work):
     work = Path(work)
     S = [json.loads(l) for l in (work / "body_fixed.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     P = pauses(S, work / "audio.wav")
@@ -76,22 +97,49 @@ def main(work):
         notes.append({"refined": S[k]["id"], "pause": round(parts["pause"], 2), "score": round(sc, 2), "reason": why})
         print(f"切点 {tm(S[k]['start'])} 句{S[k]['id']}  {why}", flush=True)
     starts = [0] + [k for k, _, _ in chosen]
+    write_json(work / "chapter_plan.json", {"starts": starts, "notes": notes, "total": total})
+    print("分章切点已保存。", flush=True)
+
+def describe_plan(work):
+    work = Path(work)
+    S = [json.loads(l) for l in (work / "body_fixed.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    plan = json.loads((work / "chapter_plan.json").read_text(encoding="utf-8"))
+    starts, notes, total = plan["starts"], plan["notes"], plan["total"]
+    if not starts or starts[0] != 0 or any(a >= b for a, b in zip(starts, starts[1:])) or starts[-1] >= len(S):
+        raise ValueError("Invalid chapter plan")
     chapters = []
     for n, a in enumerate(starts):
         z = starts[n + 1] - 1 if n + 1 < len(starts) else len(S) - 1
         seg = S[a:z + 1]
-        title, summary = describe("".join(s["text"] for s in seg))
+        text = "".join(s["text"] for s in seg)
+        key = digest_data({"text": text, "model": config.inference_identity()})
+        cache = work / "chapter_descriptions" / (key + ".json")
+        if cache.exists():
+            desc = json.loads(cache.read_text(encoding="utf-8"))
+            title, summary = desc["title"], desc["summary"]
+            if not isinstance(title, str) or not title or not isinstance(summary, str) or not summary:
+                raise ValueError("Invalid chapter description cache")
+        else:
+            title, summary = describe(text)
+            write_json(cache, {"title": title, "summary": summary})
         chapters.append({"idx": n + 1, "title": title, "summary": summary,
                          "start_id": seg[0]["id"], "end_id": seg[-1]["id"],
                          "start": seg[0]["start"], "end": seg[-1]["end"]})
         print(f"第{n + 1}章 {tm(seg[0]['start'])}-{tm(seg[-1]['end'])} {title}", flush=True)
     # 整场视频都要覆盖：第一章从 0 秒开始，最后一章到视频结束
     chapters[0]["start"] = 0.0
-    chapters[-1]["end"] = max(chapters[-1]["end"], total)
-    (work / "chapters.json").write_text(json.dumps({"chapters": chapters, "refine_notes": notes},
-                                                    ensure_ascii=False, indent=1), encoding="utf-8")
+    for a, b in zip(chapters, chapters[1:]):
+        a["end"] = b["start"]
+    chapters[-1]["end"] = total
+    write_json(work / "chapters.json", {"chapters": chapters, "refine_notes": notes})
     print("DONE")
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    work, phase = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "all"
+    if phase not in ("all", "plan", "describe"):
+        raise ValueError("Unknown chapter phase")
+    if phase != "describe":
+        make_plan(work)
+    if phase != "plan":
+        describe_plan(work)

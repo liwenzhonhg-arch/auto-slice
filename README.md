@@ -1,11 +1,60 @@
-# 智能切片
+# Auto-Slice · FlashRT SpacemiT K3
 
-把一场直播/会议长视频，全自动、全本地地按话题切成章节短视频（目标 2～3 分钟），每章输出 mp4、SRT 字幕、标题、导读和复核报告；
-可再合成 9:16 竖屏成片。语音识别用本机 Qwen3-ASR，分章/标题用本机 Ollama（qwen3:8b + qwen3-embedding），视频和语音不出本机。
+将长视频转写、纠错、按语义分章，并输出章节视频、SRT、标题、导读和复核报告。可通过 HTTP API 管理任务，也可用命令行分阶段运行。竖屏合成使用已有章节的标题和字幕。
 
-- 使用方法：见 `使用说明.txt`
-- 安装方法：见 `安装说明（给装机的人）.txt`
-- 启动：双击 `启动.bat`；命令行：`python code/run.py <视频> [输出目录]`
-- 需要：Windows、NVIDIA 显卡（建议显存 ≥ 8GB）、ffmpeg、Ollama、Qwen3-ASR-1.7B 模型（模型文件不在仓库内）
+## 架构
 
-流程：1 转写 → 2 整理句子 → 3 术语纠错 → 4 分章+导读 → 5 先出文字稿、再切视频 → （可选）竖屏成片。
+K3 宿主机上的 FlashCLI 提供 FlashRT 模型 HTTP 服务。现有 host 网络模式容器内运行 Auto-Slice、FastAPI 和 FFmpeg，通过 127.0.0.1 调用模型。容器不安装模型权重、PyTorch 或 Ollama。应用不会启动或停止宿主机服务。
+
+| 用途 | 配置项 | 默认地址 |
+|---|---|---|
+| ASR | `asr_model`、`asr_bundle` | `http://127.0.0.1:8790` |
+| LLM | `llm_model`、`llm_bundle` | `http://127.0.0.1:8791` |
+| Embedding | `embedding_model`、`embedding_bundle` | `http://127.0.0.1:8792` |
+
+部署时在本地配置实际 HTTP 模型 ID 和模型版本或缓存标识。标识可使用本地版本标签，模型变更时同步更新。配置文件和环境变量不要提交到 Git。
+
+## 安装与启动
+
+目标环境为现有 Debian 13 riscv64 Docker 容器，需 Python 3、FFmpeg 和中文字体。以下命令在容器内的项目根目录执行。
+
+```bash
+bash install_flashrt.sh
+test -f code/config.json || cp code/config.flashrt.example.json code/config.json
+# 按实际服务修改 code/config.json 中的地址和模型 ID。
+read -r -s -p "Auto-Slice API Key: " KEY
+export SMARTSLICE_API_KEYS="$KEY"
+bash start_flashrt.sh
+```
+
+默认监听 `127.0.0.1:8000`。`/healthz` 检查应用存活，带 Key 的 `/v1/health` 检查应用和三个模型。应用可以在模型离线时启动。配置优先级为 `FLASHRT_<配置项大写>` 环境变量、`code/config.json`、内置默认值。另支持 `FLASHRT_CONFIG` 指定配置文件，保留 `SMARTSLICE_API_KEYS` 和 `SMARTSLICE_DATA` 环境变量。API Key 不提交到 Git。配置说明见 `code/config.flashrt.example.json`。
+
+## HTTP 使用
+
+以下示例在容器内或能访问该本机监听地址的宿主机执行。`KEY` 为应用配置的 Key，`VIDEO` 为本地视频路径。
+
+```bash
+HOST=http://127.0.0.1:8000
+curl -fsS "$HOST/healthz"
+curl -fsS -H "Authorization: Bearer $KEY" "$HOST/v1/health"
+curl -fsS -H "Authorization: Bearer $KEY" -F "file=@$VIDEO" -F target=120-210 "$HOST/v1/jobs"
+# 将返回的 id 填入 JOB
+curl -fsS -H "Authorization: Bearer $KEY" "$HOST/v1/jobs/$JOB"
+curl -fsS -H "Authorization: Bearer $KEY" "$HOST/v1/jobs/$JOB/chapters"
+curl -fsS -H "Authorization: Bearer $KEY" "$HOST/v1/jobs/$JOB/log"
+```
+
+任务一次执行一个。`POST /v1/jobs/{id}/cancel` 取消，`POST /v1/jobs/{id}/resume` 恢复失败或已取消的任务，`DELETE /v1/jobs/{id}` 删除任务。`PUT /v1/jobs/{id}/chapters/{idx}` 修改标题、导读和 SRT。`GET /v1/jobs/{id}/files/{path}` 下载章节文件。切片完成后可通过 `POST /v1/jobs/{id}/vertical` 生成竖屏视频。交互文档位于 `/docs`。
+
+命令行运行可使用 `runtime/venv/bin/python code/run.py "$VIDEO" "$OUT"`。阶段边界和模型切换见 [K3 部署](docs/K3_DEPLOYMENT.md)。
+
+## 文档
+
+- [适配说明](docs/FLASHRT_ADAPTATION.md)
+- [K3 部署与联调](docs/K3_DEPLOYMENT.md)
+- [测试报告](docs/TEST_REPORT.md)
+- [交接记录](docs/HANDOVER.md)
+
+本地模拟测试不能确认 K3 推理速度、实际显存或内存占用及三个模型同时驻留的可行性。部署后需按真实服务帮助和返回数据完成验收。
+
+原项目来自 [rainiko06/auto-slice](https://github.com/rainiko06/auto-slice)。

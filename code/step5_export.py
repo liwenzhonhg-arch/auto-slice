@@ -2,9 +2,9 @@
 用法: python step5_export.py <视频> <工作目录> <输出目录>
 切视频用重新编码(精确到帧)，不用流拷贝(流拷贝只能切在关键帧，会不准)。
 """
-import json, os, re, shutil, subprocess, sys
+import json, os, re, shutil, subprocess, sys, tempfile, time
 from pathlib import Path
-from util import ascii_link, tmp_base
+from metrics import record
 
 NL = "\n"
 SRT_CHARS = 12   # 字幕每行字数（竖屏成片直接用这份字幕，手机屏上一行放得下）
@@ -16,9 +16,11 @@ def tm(s):
 
 
 def srt_time(t):
-    t = max(t, 0)
-    h, m, s = int(t // 3600), int(t % 3600 // 60), t % 60
-    return f"{h:02d}:{m:02d}:{int(s):02d},{int(round((s - int(s)) * 1000)):03d}"
+    ms = round(max(t, 0) * 1000)
+    h, ms = divmod(ms, 3600000)
+    m, ms = divmod(ms, 60000)
+    s, ms = divmod(ms, 1000)
+    return f"{h:02d}:{m:02d}:{s:02d},{ms:03d}"
 
 
 def split_text(text, limit=18):
@@ -83,6 +85,7 @@ def main(video, work, outdir):
     S = [json.loads(l) for l in (work / "body_fixed.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     rep = ["# 切片复核报告", "", f"源视频：{Path(video).name}", f"章节数：{len(chapters)}", ""]
     stems = []
+    text_started = time.monotonic()
     # ---- 第一阶段：文字稿 ----
     for n, c in enumerate(chapters):
         dur = chapter_bounds(chapters, n)
@@ -97,8 +100,9 @@ def main(video, work, outdir):
         if not (cdir / f"{stem}_标题.txt").exists():
             from titles import make_title
             (cdir / f"{stem}_标题.txt").write_text(make_title(c) + NL, encoding="utf-8")
-        (cdir / f"{stem}_导读.txt").write_text(
-            f"{c['title']}{NL}{NL}{c['summary']}{NL}{NL}原视频时间：{tm(c['start'])} - {tm(c['end'])}{NL}", encoding="utf-8")
+        summary_file = cdir / f"{stem}_导读.txt"
+        if not summary_file.exists():
+            summary_file.write_text(f"{c['title']}{NL}{NL}{c['summary']}{NL}{NL}原视频时间：{tm(c['start'])} - {tm(c['end'])}{NL}", encoding="utf-8")
         rep += [f"## 第{c['idx']}章 {c['title']}", f"- 原视频时间：{tm(c['start'])} – {tm(c['end'])}（{dur / 60:.1f} 分钟）",
                 f"- 文件夹：{stem}", f"- 导读：{c['summary']}", ""]
     rep += ["## 切点复核（切点依据：模型判断话题切换 + 真实停顿时长校验）", ""]
@@ -112,22 +116,31 @@ def main(video, work, outdir):
         rep.append(f"- 切点 {tm(c['start'])}（句{c['start_id']}，前停顿 {nt['pause']} 秒）[{flag}]")
     rep += ["", "## 字幕说明", "字幕来自语音识别，经程序自动纠错（改动见 work/corrections.txt）。专业术语仍可能有错字，上线前请抽查。", ""]
     (outdir / "复核报告.md").write_text(NL.join(rep), encoding="utf-8")
+    record("subtitle_export", chapters=len(chapters), elapsed_seconds=time.monotonic()-text_started)
     print(f"文字稿已完成：{len(chapters)} 章的 字幕、标题、导读 和 复核报告 都已生成，可以先去检查修改；视频还在继续切，切完才能做竖屏成片。", flush=True)
 
     # ---- 第二阶段：切视频(慢) ----
-    tmpdir = tmp_base(video)
-    src = ascii_link(video, tmpdir)
+    src = Path(video)
     for n, c in enumerate(chapters):
         stem, dur = stems[n], chapter_bounds(chapters, n)
         mp4 = outdir / stem / f"{stem}.mp4"
         if mp4.exists() and mp4.stat().st_size > 0:        # 已经切好的(比如上次中断前)不再重切
             print(f"视频进度 {n + 1}/{len(chapters)}：{mp4.name} 已存在，跳过", flush=True)
             continue
-        tmp_out = tmpdir / f"chapter_{c['idx']:02d}.mp4"
-        r = encode(src, c["start"], dur, tmp_out)
-        if r.returncode != 0:
-            print("ffmpeg 失败:", r.stderr[-300:]); sys.exit(1)
-        shutil.move(str(tmp_out), str(mp4))
+        fd, tmp_name = tempfile.mkstemp(prefix=".encode-", suffix=".mp4", dir=mp4.parent)
+        os.close(fd)
+        tmp_out = Path(tmp_name)
+        started = time.monotonic()
+        try:
+            r = encode(src, c["start"], dur, tmp_out)
+            if r.returncode != 0:
+                record("video_encode", chapter=c["idx"], status="failed", elapsed_seconds=time.monotonic()-started)
+                raise RuntimeError("FFmpeg failed: " + r.stderr[-300:])
+            os.replace(tmp_out, mp4)
+            record("video_encode", chapter=c["idx"], status="ok", elapsed_seconds=time.monotonic()-started,
+                   duration_seconds=dur, bytes=mp4.stat().st_size)
+        finally:
+            tmp_out.unlink(missing_ok=True)
         print(f"视频进度 {n + 1}/{len(chapters)}：完成 {mp4.name} ({dur / 60:.1f} 分钟)", flush=True)
     print("全部完成 ->", outdir)
 

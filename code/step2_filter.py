@@ -4,13 +4,14 @@
 """
 import json, sys
 from pathlib import Path
+from state import write_text
 
 
 def main(work):
     work = Path(work)
     S = [json.loads(l) for l in (work / "sentences.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     body = [dict(s, noise="", gap_before=False) for s in S]
-    (work / "body.jsonl").write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in body), encoding="utf-8")
+    write_text(work / "body.jsonl", "\n".join(json.dumps(x, ensure_ascii=False) for x in body))
     print(f"共 {len(body)} 句，全部保留，不做任何剔除。")
 
 
