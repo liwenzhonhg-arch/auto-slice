@@ -35,6 +35,8 @@ def preflight():
 
 def unload_llm():
     """转写要用约 7GB 显存，先让 Ollama 把模型从显存里卸下来(不是删除，下次用会自动重新加载)。"""
+    if config._cfg["asr_device"] == "cpu" or envcheck.gpu_info() is None:
+        return              # 识别不用显卡(CPU 模式)：不用腾显存，也省得来回重新加载模型
     for m in (LLM_MODEL, config.EMB_MODEL):
         try:
             req = urllib.request.Request(OLLAMA + "/api/generate", json.dumps({"model": m, "keep_alive": 0}).encode(),

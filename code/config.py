@@ -22,6 +22,11 @@ DEFAULTS = {
     "ollama_url": "http://localhost:11434",
     "llm_model": "qwen3:8b",
     "emb_model": "qwen3-embedding:0.6b",
+    # 语音识别跑在哪：auto = 有 NVIDIA 显卡用显卡，没有就用 CPU；也可写 cuda:0 / cpu
+    "asr_device": "auto",
+    # 精度：auto = 显卡用 bfloat16，CPU 用 float32；也可写 bfloat16 / float16 / float32
+    "asr_dtype": "auto",
+    "asr_batch": 2,
 }
 
 _cfg = dict(DEFAULTS)
@@ -43,6 +48,8 @@ def _first(paths):
 def asr_python():
     return _first([_cfg["asr_python"], ROOT / "runtime" / "python" / "python.exe",
                    ROOT / "runtime" / "venv" / "Scripts" / "python.exe",
+                   ROOT / "runtime" / "venv" / "bin" / "python",          # Linux：install_linux.sh 建的环境
+                   ROOT / ".venv" / "bin" / "python",
                    _DEV_ASR / ".venv" / "Scripts" / "python.exe"])
 
 
@@ -53,10 +60,22 @@ def asr_model_dir():
 
 def ollama_exe():
     import os, shutil
-    cands = [_cfg["ollama_exe"], shutil.which("ollama"),
+    cands = [_cfg["ollama_exe"], shutil.which("ollama"), "/usr/local/bin/ollama", "/usr/bin/ollama",
              os.path.expandvars(r"%LOCALAPPDATA%\Programs\Ollama\ollama.exe"), r"D:\ollama\ollama.exe",
              r"C:\Program Files\Ollama\ollama.exe"]
     return _first(cands)
+
+
+def asr_settings():
+    """返回 (device, dtype名, batch)。auto 在这里解析，需要 torch，只在装了 torch 的识别环境里调用。"""
+    import torch
+    dev = _cfg["asr_device"]
+    if dev == "auto":
+        dev = "cuda:0" if torch.cuda.is_available() else "cpu"
+    dt = _cfg["asr_dtype"]
+    if dt == "auto":
+        dt = "bfloat16" if dev.startswith("cuda") else "float32"
+    return dev, dt, int(_cfg["asr_batch"])
 
 
 def ollama_models_candidates():

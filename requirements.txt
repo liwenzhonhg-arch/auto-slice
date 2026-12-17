@@ -1,0 +1,11 @@
+# 服务 + 切片流程（不含 torch，torch 按机器架构单独装，见 install_linux.sh）
+fastapi>=0.110
+uvicorn[standard]>=0.29
+python-multipart>=0.0.9
+pillow>=10
+numpy
+soundfile
+# 语音识别（Qwen3-ASR）
+qwen-asr==0.0.6
+transformers==4.57.6
+accelerate

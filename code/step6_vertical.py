@@ -8,11 +8,12 @@ r"""竖屏成片：把一个文件夹里的切片视频做成手机竖屏(1080x1
 成品放在各切片自己的文件夹里（NN_xxx_竖屏.mp4）。
 可以选“输出_视频名”文件夹（里面每章一个子文件夹，全部处理），也可以只选某一章的文件夹。
 
-用法: python step6_vertical.py <切片文件夹> [--bg 底图] [--font 标题字体文件] [--subfont 字幕字体文件] [--tcolor #RRGGBB 标题描边色] [--scolor #RRGGBB 字幕描边色] [--tsize 标题字号] [--ssize 字幕字号] [--logo 片尾mp4]
+用法: python step6_vertical.py <切片文件夹> [--bg 底图] [--font 标题字体文件] [--subfont 字幕字体文件] [--tcolor #RRGGBB 标题描边色] [--scolor #RRGGBB 字幕描边色] [--tsize 标题字号] [--ssize 字幕字号] [--only 文件名1.mp4|文件名2.mp4] [--logo 片尾mp4]
 """
 import os, re, shutil, subprocess, sys
 from pathlib import Path
 import config
+from util import tmp_base
 
 NL = "\n"
 W, H = 1080, 1920
@@ -127,8 +128,20 @@ def glyph_ratio(path):
 
 
 def sys_font(name):
-    p = Path(r"C:\Windows\Fonts") / name
-    return p if p.exists() else None
+    """找系统字体。Windows 在 C:\\Windows\\Fonts；Linux 在常见字体目录里找同名文件，找不到就返回 None。"""
+    if os.name == "nt":
+        p = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / name
+        return p if p.exists() else None
+    for d in LINUX_FONT_DIRS:
+        for p in Path(d).rglob(name) if Path(d).exists() else []:
+            return p
+    return None
+
+
+LINUX_FONT_DIRS = ["/usr/share/fonts", "/usr/local/share/fonts", str(Path.home() / ".fonts")]
+LINUX_CJK_FONTS = ["NotoSansCJK-Bold.ttc", "NotoSansCJK-Regular.ttc", "NotoSansSC-Bold.otf", "NotoSansSC-Regular.otf",
+                   "SourceHanSansSC-Bold.otf", "SourceHanSansSC-Regular.otf", "wqy-microhei.ttc", "wqy-zenhei.ttc",
+                   "DroidSansFallbackFull.ttf"]
 
 
 def make_ass(title, cues, total, title_font=None, sub_font=None, title_rgb=(30, 80, 200), sub_rgb=(16, 32, 64),
@@ -172,8 +185,11 @@ def default_title_font():
 def default_sub_font():
     """没手动选字幕字体时：config.json 的 sub_font_file，或 素材\\字幕字体.*，否则用 Windows 自带的黑体(simhei.ttf)。"""
     c = config._cfg.get("sub_font_file")
-    sysf = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts" / "simhei.ttf"
-    for p in ([c] if c else []) + sorted((config.ROOT / "素材").glob("字幕字体.*")) + [sysf]:
+    if os.name == "nt":
+        sysf = [sys_font("simhei.ttf")]
+    else:     # Linux：先找仓库自带的 素材\NotoSansSC*，再找系统里装的中文字体
+        sysf = sorted((config.ROOT / "素材").glob("NotoSansSC*")) + [sys_font(n) for n in LINUX_CJK_FONTS]
+    for p in ([c] if c else []) + sorted((config.ROOT / "素材").glob("字幕字体.*")) + sysf:
         if p and Path(p).suffix.lower() in (".ttf", ".otf", ".ttc") and Path(p).exists():
             return Path(p)
     return None
@@ -236,7 +252,7 @@ def render(folder, bg=None, font=None, logo=None, only=None, log=print, sub_font
     if not items:
         log("错误：这个文件夹里没有可用的切片（需要 .mp4 + 同名 _标题.txt + 同名 .srt）。")
         return 1
-    tmp = Path(folder.anchor or "C:\\") / "_ascii_tmp" / "vertical"     # 纯英文路径的工作目录(ffmpeg 对中文路径不稳)
+    tmp = tmp_base(folder) / "vertical"     # 纯英文路径的工作目录(ffmpeg 对中文路径不稳)
     shutil.rmtree(tmp, ignore_errors=True)
     tmp.mkdir(parents=True)
     # 底图
@@ -252,8 +268,8 @@ def render(folder, bg=None, font=None, logo=None, only=None, log=print, sub_font
     font = font or default_title_font()
     sub_font = sub_font or default_sub_font()
     tsz, ssz = title_size or TITLE_SIZE, sub_size or SUB_SIZE
-    tratio = glyph_ratio(font or sys_font("msyhbd.ttc"))
-    sratio = glyph_ratio(sub_font or sys_font("msyhbd.ttc"))
+    tratio = glyph_ratio(font or (sys_font("msyhbd.ttc") or default_sub_font()))
+    sratio = glyph_ratio(sub_font or (sys_font("msyhbd.ttc") or default_sub_font()))
     # 描边颜色：手动指定优先，否则按底图自动配色
     auto_t, auto_s = auto_colors(tmp / "bg.png")
     title_rgb = parse_hex(title_color) or auto_t
@@ -324,7 +340,7 @@ def render(folder, bg=None, font=None, logo=None, only=None, log=print, sub_font
 
 if __name__ == "__main__":
     a = sys.argv[1:]
-    opt = {k: a[i + 1] for i, k in enumerate(a) if k in ("--bg", "--font", "--subfont", "--logo", "--tcolor", "--scolor", "--tsize", "--ssize") and i + 1 < len(a)}
-    sys.exit(render(a[0], opt.get("--bg"), opt.get("--font"), opt.get("--logo"), log=lambda m: print(m, flush=True), sub_font=opt.get("--subfont"), title_color=opt.get("--tcolor"), sub_color=opt.get("--scolor"),
+    opt = {k: a[i + 1] for i, k in enumerate(a) if k in ("--bg", "--font", "--subfont", "--logo", "--tcolor", "--scolor", "--tsize", "--ssize", "--only") and i + 1 < len(a)}
+    sys.exit(render(a[0], opt.get("--bg"), opt.get("--font"), opt.get("--logo"), only=(opt["--only"].split("|") if opt.get("--only") else None), log=lambda m: print(m, flush=True), sub_font=opt.get("--subfont"), title_color=opt.get("--tcolor"), sub_color=opt.get("--scolor"),
                     title_size=int(opt["--tsize"]) if opt.get("--tsize", "").isdigit() else None,
                     sub_size=int(opt["--ssize"]) if opt.get("--ssize", "").isdigit() else None))

@@ -4,7 +4,7 @@
 import json, os, re, subprocess, sys, time
 os.environ.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:True")   # 减少显存碎片
 from pathlib import Path
-from util import ascii_link
+from util import ascii_link, tmp_base
 
 import config
 MODEL = config.asr_model_dir()
@@ -16,7 +16,7 @@ def run(cmd):
 
 def extract_audio(video, wav):
     if not wav.exists():
-        src = ascii_link(video, Path(Path(video).anchor) / "_ascii_tmp")
+        src = ascii_link(video, tmp_base(video))
         r = run(["ffmpeg", "-y", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000", str(wav)])
         assert wav.exists(), r.stderr[-500:]
 
@@ -81,9 +81,11 @@ def main():
     done = 0
     if out.exists():
         done = sum(1 for l in out.read_text(encoding="utf-8").splitlines() if l.strip())
-    model = Qwen3ASRModel.from_pretrained(str(MODEL), dtype=torch.bfloat16, device_map="cuda:0",
-                                          max_inference_batch_size=2, max_new_tokens=256)
-    t0, B = time.time(), 2
+    dev, dtn, B = config.asr_settings()
+    print(f"识别设备：{dev}，精度：{dtn}，批大小：{B}", flush=True)
+    model = Qwen3ASRModel.from_pretrained(str(MODEL), dtype=getattr(torch, dtn), device_map=dev,
+                                          max_inference_batch_size=B, max_new_tokens=256)
+    t0 = time.time()
     with out.open("a", encoding="utf-8") as f:
         for i in range(done, len(segs), B):
             grp = segs[i:i + B]
@@ -94,7 +96,7 @@ def main():
                 if "out of memory" not in str(e).lower():
                     raise
                 print("  显存不足，清缓存后逐句重试", flush=True)
-                torch.cuda.empty_cache()
+                if torch.cuda.is_available(): torch.cuda.empty_cache()
                 res = []
                 for it in items:
                     res += model.transcribe(audio=[it], language="Chinese", context="")

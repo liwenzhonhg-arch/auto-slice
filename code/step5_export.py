@@ -4,7 +4,7 @@
 """
 import json, os, re, shutil, subprocess, sys
 from pathlib import Path
-from util import ascii_link
+from util import ascii_link, tmp_base
 
 NL = "\n"
 SRT_CHARS = 12   # 字幕每行字数（竖屏成片直接用这份字幕，手机屏上一行放得下）
@@ -115,7 +115,7 @@ def main(video, work, outdir):
     print(f"文字稿已完成：{len(chapters)} 章的 字幕、标题、导读 和 复核报告 都已生成，可以先去检查修改；视频还在继续切，切完才能做竖屏成片。", flush=True)
 
     # ---- 第二阶段：切视频(慢) ----
-    tmpdir = Path(video).anchor and Path(Path(video).anchor) / "_ascii_tmp"
+    tmpdir = tmp_base(video)
     src = ascii_link(video, tmpdir)
     for n, c in enumerate(chapters):
         stem, dur = stems[n], chapter_bounds(chapters, n)

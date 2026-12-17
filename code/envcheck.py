@@ -1,8 +1,9 @@
 """环境检查 + 自动启动 Ollama。命令行直接运行：python envcheck.py
 """
-import ctypes, json, os, shutil, subprocess, sys, time, urllib.request
+import json, os, shutil, subprocess, sys, time, urllib.request
 from pathlib import Path
 import config
+from util import IS_WIN
 
 NOWIN = 0x08000000 if os.name == "nt" else 0     # 不弹黑窗口
 
@@ -35,7 +36,11 @@ def ensure_ollama(log=print):
     cands = config.ollama_models_candidates() or [None]
     for md in cands:
         if have is not None:        # 已在运行但模型不全：只能换目录重启，先关掉我们能关的
-            _run(["taskkill", "/IM", "ollama.exe", "/F"]); _run(["taskkill", "/IM", "ollama app.exe", "/F"]); time.sleep(2)
+            if os.name == "nt":
+                _run(["taskkill", "/IM", "ollama.exe", "/F"]); _run(["taskkill", "/IM", "ollama app.exe", "/F"])
+            else:
+                _run(["pkill", "-x", "ollama"])
+            time.sleep(2)
         env = dict(os.environ)
         if md:
             env["OLLAMA_MODELS"] = md
@@ -61,6 +66,14 @@ def gpu_info():
 
 
 def ram_mb():
+    if os.name != "nt":
+        info = {}
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            k, _, v = line.partition(":")
+            info[k] = int(v.split()[0]) // 1024 if v.split() else 0
+        return info.get("MemTotal", 0), info.get("MemAvailable", info.get("MemFree", 0))
+    import ctypes
+
     class MS(ctypes.Structure):
         _fields_ = [("l", ctypes.c_ulong), ("load", ctypes.c_ulong), ("tp", ctypes.c_ulonglong), ("ap", ctypes.c_ulonglong),
                     ("tpf", ctypes.c_ulonglong), ("apf", ctypes.c_ulonglong), ("tv", ctypes.c_ulonglong), ("av", ctypes.c_ulonglong), ("ae", ctypes.c_ulonglong)]
@@ -73,7 +86,10 @@ def check_all(try_start_ollama=False):
     """返回 [(状态, 项目, 说明)]，状态：ok / warn / bad。"""
     res = []
     g = gpu_info()
-    if g is None:
+    cpu_asr = config._cfg["asr_device"] == "cpu"
+    if g is None and (cpu_asr or not IS_WIN):
+        res.append(("warn", "显卡", "没检测到 NVIDIA 显卡，语音转写会用 CPU（比显卡慢很多，一小时视频的耗时请以实测为准）。"))
+    elif g is None:
         res.append(("bad", "显卡", "没检测到 NVIDIA 显卡。语音转写需要 NVIDIA 显卡（显存约 7GB 以上），这台电脑跑不了。"))
     elif g[1] < 7500:
         res.append(("bad", "显卡", f"{g[0]}，显存 {g[1] // 1024:.0f}GB，不够（至少需要约 8GB）。"))

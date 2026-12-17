@@ -1,0 +1,431 @@
+"""智能切片 后台服务（HTTP 接口）。没有窗口，别的系统填“接口地址 + API Key”就能调用。
+
+启动：  python service.py            （默认监听 0.0.0.0:8000，可用 config.json 的 host / port 改）
+文档：  启动后浏览器打开  http://服务器地址:8000/docs   能看到全部接口并在线试用
+
+鉴权：  所有 /v1/* 接口都要带请求头  Authorization: Bearer <API Key>
+        Key 在 config.json 的 "api_keys": ["xxx", ...]，或环境变量 SMARTSLICE_API_KEYS=xxx,yyy 里配置。
+        没配 Key 服务拒绝启动（本地调试可设 SMARTSLICE_ALLOW_NO_AUTH=1 跳过）。
+
+设计：  一次只处理一个任务（显存/内存决定的），其余排队。每个任务是一个独立文件夹，
+        服务重启后会自动把没做完的任务接着做（切片流程本身支持断点续跑）。
+"""
+import hmac, json, os, queue, re, shutil, subprocess, sys, threading, time, urllib.request, uuid
+from pathlib import Path
+from typing import Optional
+
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel
+
+import config, envcheck
+
+HERE = Path(__file__).resolve().parent
+DATA = Path(os.environ.get("SMARTSLICE_DATA") or config._cfg.get("data_dir") or (config.ROOT / "data"))
+JOBS = DATA / "jobs"
+JOBS.mkdir(parents=True, exist_ok=True)
+ALLOWED_INPUT_DIRS = [Path(p).resolve() for p in config._cfg.get("allowed_input_dirs", [])]
+DEFAULT_TARGET = config._cfg.get("default_target", [120, 210])          # 每段目标时长(秒)，null = 按话题自然分
+MAX_UPLOAD_GB = float(config._cfg.get("max_upload_gb", 20))
+
+STEP_NAMES = {1: "语音转写", 2: "整理句子", 3: "术语纠错", 4: "分章+导读", 5: "文字稿+切视频"}
+STEP_PCT = {1: 0, 2: 40, 3: 42, 4: 72, 5: 78}          # 每步开始时的大致进度(%)
+
+app = FastAPI(title="智能切片服务", version="1.0",
+              description="把长视频按话题全自动切成章节短视频，并输出字幕、标题、导读；可再合成 9:16 竖屏成片。全部在本机运行。")
+
+
+# ---------------------------------------------------------------- 鉴权
+def _keys():
+    ks = list(config._cfg.get("api_keys", []))
+    ks += [k.strip() for k in os.environ.get("SMARTSLICE_API_KEYS", "").split(",") if k.strip()]
+    return ks
+
+
+def auth(authorization: Optional[str] = Header(None)):
+    ks = _keys()
+    if not ks:
+        if os.environ.get("SMARTSLICE_ALLOW_NO_AUTH") == "1":
+            return
+        raise HTTPException(503, "服务没有配置 API Key")
+    tok = (authorization or "")[7:].strip() if (authorization or "").lower().startswith("bearer ") else ""
+    if not any(hmac.compare_digest(tok, k) for k in ks):
+        raise HTTPException(401, "API Key 不对或没有提供（请求头 Authorization: Bearer <Key>）")
+
+
+# ---------------------------------------------------------------- 任务存取
+_lock = threading.Lock()
+_q = queue.Queue()
+_procs = {}            # job_id -> 正在跑的子进程
+_cancel = set()
+
+
+def jdir(jid):
+    if not re.fullmatch(r"[0-9a-f]{12}", jid):
+        raise HTTPException(404, "任务不存在")
+    d = JOBS / jid
+    if not d.exists():
+        raise HTTPException(404, "任务不存在")
+    return d
+
+
+def load(jid):
+    return json.loads((jdir(jid) / "job.json").read_text(encoding="utf-8"))
+
+
+def save(job):
+    with _lock:
+        p = JOBS / job["id"] / "job.json"
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps(job, ensure_ascii=False, indent=1), encoding="utf-8")
+        os.replace(tmp, p)
+
+
+def update(jid, **kw):
+    job = load(jid)
+    job.update(kw)
+    job["updated"] = time.time()
+    save(job)
+    return job
+
+
+def new_job(kind, name, params, parent=None):
+    jid = uuid.uuid4().hex[:12]
+    (JOBS / jid).mkdir(parents=True)
+    job = {"id": jid, "kind": kind, "name": name, "status": "queued", "step": "", "progress": 0, "message": "排队中",
+           "text_ready": False, "created": time.time(), "updated": time.time(), "params": params, "parent": parent, "error": ""}
+    save(job)
+    return job
+
+
+def public(job):
+    d = {k: v for k, v in job.items() if k not in ("params",)}
+    d["params"] = {k: v for k, v in job["params"].items() if k not in ("video",)}
+    return d
+
+
+# ---------------------------------------------------------------- 后台执行
+def _run_cmd(jid, cmd, on_line):
+    log = (JOBS / jid / "log.txt").open("a", encoding="utf-8")
+    env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
+    p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
+                         errors="replace", env=env, cwd=str(HERE))
+    _procs[jid] = p
+    try:
+        for line in p.stdout:
+            line = line.rstrip()
+            log.write(line + "\n"); log.flush()
+            on_line(line)
+        return p.wait()
+    finally:
+        _procs.pop(jid, None)
+        log.close()
+
+
+def _do_slice(job):
+    jid, pr = job["id"], job["params"]
+    out = JOBS / jid / "out"
+    jf = JOBS / jid / "run_job.json"
+    jf.write_text(json.dumps({"video": pr["video"], "out": str(out), "target": pr.get("target")}, ensure_ascii=False), encoding="utf-8")
+
+    def on_line(line):
+        m = re.match(r"=== (\d)/5 ", line)
+        if m:
+            n = int(m.group(1))
+            update(jid, step=STEP_NAMES[n], progress=STEP_PCT[n], message=f"{n}/5 {STEP_NAMES[n]}")
+        m = re.match(r"视频进度 (\d+)/(\d+)", line)
+        if m:
+            a, b = int(m.group(1)), int(m.group(2))
+            update(jid, progress=80 + int(20 * a / b), message=f"文字稿已完成，正在切视频 {a}/{b}")
+        if line.startswith("文字稿已完成"):
+            update(jid, text_ready=True, progress=80, message="文字稿已完成，视频还在切")
+        m = re.match(r"进度 (\d+)/(\d+)", line)
+        if m:
+            update(jid, progress=int(40 * int(m.group(1)) / max(int(m.group(2)), 1)))
+
+    rc = _run_cmd(jid, [sys.executable, str(HERE / "run.py"), str(jf)], on_line)
+    return rc
+
+
+def _do_vertical(job):
+    jid, pr = job["id"], job["params"]
+    parent = pr["parent_out"]
+    cmd = [sys.executable, str(HERE / "step6_vertical.py"), parent]
+    flags = {"font": "--font", "sub_font": "--subfont", "background": "--bg", "logo": "--logo", "title_color": "--tcolor",
+             "sub_color": "--scolor", "title_size": "--tsize", "sub_size": "--ssize"}
+    for k, f in flags.items():
+        if pr.get(k):
+            cmd += [f, str(pr[k])]
+    if pr.get("only"):
+        cmd += ["--only", "|".join(pr["only"])]
+    total = {"n": 0}
+
+    def on_line(line):
+        m = re.match(r"竖屏完成 \((\d+)/(\d+)\)", line)
+        if m:
+            update(jid, progress=int(100 * int(m.group(1)) / int(m.group(2))), message=line)
+        elif line.strip():
+            update(jid, message=line[:200])
+
+    return _run_cmd(jid, cmd, on_line)
+
+
+def worker():
+    while True:
+        jid = _q.get()
+        try:
+            job = load(jid)
+            if jid in _cancel or job["status"] == "cancelled":
+                continue
+            update(jid, status="running", message="开始处理", error="")
+            rc = _do_slice(job) if job["kind"] == "slice" else _do_vertical(job)
+            if jid in _cancel:
+                update(jid, status="cancelled", message="已取消")
+            elif rc == 0:
+                update(jid, status="done", progress=100, message="完成")
+            else:
+                tail = (JOBS / jid / "log.txt").read_text(encoding="utf-8", errors="replace").strip().splitlines()[-3:]
+                update(jid, status="failed", message="失败", error=" / ".join(tail))
+        except Exception as e:
+            try:
+                update(jid, status="failed", message="失败", error=repr(e))
+            except Exception:
+                pass
+
+
+@app.on_event("startup")
+def _startup():
+    for d in sorted(JOBS.iterdir()):          # 重启后：没做完的任务接着做
+        try:
+            job = json.loads((d / "job.json").read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        if job["status"] in ("queued", "running"):
+            update(job["id"], status="queued", message="服务重启，重新排队（会从断点继续）")
+            _q.put(job["id"])
+    threading.Thread(target=worker, daemon=True).start()
+
+
+# ---------------------------------------------------------------- 接口：任务
+def _parse_target(t):
+    if t is None or t == "":
+        return DEFAULT_TARGET
+    if t.lower() in ("none", "null", "topic"):
+        return None
+    m = re.fullmatch(r"(\d+)\s*[-,~]\s*(\d+)", t)
+    if not m or int(m.group(1)) >= int(m.group(2)):
+        raise HTTPException(400, 'target 格式应为 "120-210"（每段最短-最长秒数）或 "none"（按话题自然分）')
+    return [int(m.group(1)), int(m.group(2))]
+
+
+@app.post("/v1/jobs", dependencies=[Depends(auth)], summary="提交切片任务")
+async def create_job(file: Optional[UploadFile] = File(None, description="视频文件（上传）"),
+                     video_path: Optional[str] = Form(None, description="服务器上已有的视频路径（需在 allowed_input_dirs 里）"),
+                     video_url: Optional[str] = Form(None, description="http/https 视频链接，服务器自己下载"),
+                     target: Optional[str] = Form(None, description='每段目标时长，如 "120-210"（秒，默认 2~3.5 分钟）；"none" 按话题自然分'),
+                     name: Optional[str] = Form(None, description="任务名（可选）")):
+    if sum(x is not None for x in (file, video_path, video_url)) != 1:
+        raise HTTPException(400, "file / video_path / video_url 三选一")
+    tgt = _parse_target(target)
+    job = new_job("slice", name or (file.filename if file else (video_path or video_url)), {"target": tgt})
+    jid, d = job["id"], JOBS / job["id"]
+    try:
+        if file is not None:
+            ext = Path(file.filename or "").suffix.lower()[:8] or ".mp4"
+            dst, n = d / f"input{ext}", 0
+            with dst.open("wb") as f:
+                while chunk := await file.read(1 << 20):
+                    n += len(chunk)
+                    if n > MAX_UPLOAD_GB * 2 ** 30:
+                        raise HTTPException(413, f"文件超过 {MAX_UPLOAD_GB:g}GB")
+                    f.write(chunk)
+        elif video_path:
+            src = Path(video_path).resolve()
+            if not any(src == a or a in src.parents for a in ALLOWED_INPUT_DIRS):
+                raise HTTPException(403, "这个路径不在允许读取的目录里（config.json 的 allowed_input_dirs）")
+            if not src.is_file():
+                raise HTTPException(400, "文件不存在")
+            dst = src                                   # 直接读原文件，不复制
+        else:
+            if not re.match(r"https?://", video_url):
+                raise HTTPException(400, "video_url 只支持 http / https")
+            dst = d / ("input" + (Path(video_url.split("?")[0]).suffix.lower()[:8] or ".mp4"))
+            urllib.request.urlretrieve(video_url, dst)
+    except Exception:
+        shutil.rmtree(d, ignore_errors=True)
+        raise
+    job["params"]["video"] = str(dst)
+    save(job)
+    _q.put(jid)
+    return public(job)
+
+
+@app.get("/v1/jobs", dependencies=[Depends(auth)], summary="任务列表")
+def list_jobs(limit: int = 50):
+    js = []
+    for d in JOBS.iterdir():
+        try:
+            js.append(json.loads((d / "job.json").read_text(encoding="utf-8")))
+        except Exception:
+            pass
+    js.sort(key=lambda j: -j["created"])
+    return [public(j) for j in js[:limit]]
+
+
+@app.get("/v1/jobs/{jid}", dependencies=[Depends(auth)], summary="查询任务进度")
+def get_job(jid: str):
+    return public(load(jid))
+
+
+@app.post("/v1/jobs/{jid}/cancel", dependencies=[Depends(auth)], summary="取消任务")
+def cancel(jid: str):
+    job = load(jid)
+    if job["status"] in ("done", "failed", "cancelled"):
+        return public(job)
+    _cancel.add(jid)
+    p = _procs.get(jid)
+    if p:
+        p.terminate()
+    return public(update(jid, status="cancelled", message="已取消"))
+
+
+@app.delete("/v1/jobs/{jid}", dependencies=[Depends(auth)], summary="删除任务及其全部文件")
+def delete(jid: str):
+    job = load(jid)
+    if job["status"] == "running":
+        raise HTTPException(409, "任务正在运行，请先取消")
+    shutil.rmtree(JOBS / jid, ignore_errors=True)
+    return {"deleted": jid}
+
+
+@app.get("/v1/jobs/{jid}/log", dependencies=[Depends(auth)], summary="任务日志(最后 200 行)")
+def get_log(jid: str):
+    p = jdir(jid) / "log.txt"
+    return {"lines": p.read_text(encoding="utf-8", errors="replace").splitlines()[-200:] if p.exists() else []}
+
+
+# ---------------------------------------------------------------- 接口：章节
+def _out(jid):
+    job = load(jid)
+    if job["kind"] != "slice":
+        raise HTTPException(400, "这是竖屏任务，章节在它的 parent 任务里")
+    return JOBS / jid / "out"
+
+
+def _chapter_dirs(out):
+    return {int(d.name[:2]): d for d in out.iterdir() if d.is_dir() and re.match(r"\d\d_", d.name)} if out.exists() else {}
+
+
+def _read(p, default=""):
+    return p.read_text(encoding="utf-8") if p.exists() else default
+
+
+@app.get("/v1/jobs/{jid}/chapters", dependencies=[Depends(auth)], summary="章节列表（标题、导读、起止时间、字幕、是否需要人工复核）")
+def chapters(jid: str, with_srt: bool = True):
+    out = _out(jid)
+    cj = out / "_中间文件" / "chapters.json"
+    if not cj.exists():
+        return {"ready": False, "chapters": []}
+    data = json.loads(cj.read_text(encoding="utf-8"))
+    notes = data.get("refine_notes", [])
+    dirs = _chapter_dirs(out)
+    res = []
+    for c in data["chapters"]:
+        d = dirs.get(c["idx"])
+        if d is None:
+            continue
+        stem = d.name
+        note = notes[c["idx"] - 2] if c["idx"] >= 2 and c["idx"] - 2 < len(notes) else None
+        item = {"idx": c["idx"], "folder": stem, "start": c["start"], "end": c["end"],
+                "title": _read(d / f"{stem}_标题.txt").strip() or c["title"],
+                "summary": _read(d / f"{stem}_导读.txt").strip(),
+                "needs_review": bool(note and "低置信度" in note["reason"]),
+                "cut_reason": note["reason"] if note else "视频开头",
+                "video": f"{stem}/{stem}.mp4" if (d / f"{stem}.mp4").exists() and (d / f"{stem}.mp4").stat().st_size > 0 else None,
+                "vertical": f"{stem}/{stem}_竖屏.mp4" if (d / f"{stem}_竖屏.mp4").exists() else None}
+        if with_srt:
+            item["srt"] = _read(d / f"{stem}.srt")
+        res.append(item)
+    return {"ready": True, "text_ready": load(jid)["text_ready"], "chapters": res}
+
+
+class ChapterEdit(BaseModel):
+    title: Optional[str] = None
+    summary: Optional[str] = None
+    srt: Optional[str] = None
+
+
+@app.put("/v1/jobs/{jid}/chapters/{idx}", dependencies=[Depends(auth)], summary="修改某一章的标题 / 导读 / 字幕（竖屏成片会用修改后的内容）")
+def edit_chapter(jid: str, idx: int, body: ChapterEdit):
+    d = _chapter_dirs(_out(jid)).get(idx)
+    if d is None:
+        raise HTTPException(404, "没有这一章")
+    for val, suffix in ((body.title, "_标题.txt"), (body.summary, "_导读.txt"), (body.srt, ".srt")):
+        if val is not None:
+            (d / f"{d.name}{suffix}").write_text(val, encoding="utf-8")
+    return {"ok": True}
+
+
+@app.get("/v1/jobs/{jid}/files/{path:path}", dependencies=[Depends(auth)], summary="下载文件（章节视频、字幕、竖屏成片、复核报告）")
+def download(jid: str, path: str):
+    base = _out(jid).resolve()
+    f = (base / path).resolve()
+    if base not in f.parents or not f.is_file() or "_中间文件" in f.parts:
+        raise HTTPException(404, "文件不存在")
+    return FileResponse(f, filename=f.name)
+
+
+# ---------------------------------------------------------------- 接口：竖屏成片
+@app.post("/v1/jobs/{jid}/vertical", dependencies=[Depends(auth)], summary="把切片做成 9:16 竖屏成片")
+async def vertical(jid: str,
+                   chapters: Optional[str] = Form(None, description="只做这些章，逗号分隔，如 1,3,5；不填=全部"),
+                   title_color: Optional[str] = Form(None, description="标题描边色 #RRGGBB，不填按底图自动配色"),
+                   sub_color: Optional[str] = Form(None, description="字幕描边色 #RRGGBB"),
+                   title_size: Optional[int] = Form(None), sub_size: Optional[int] = Form(None),
+                   title_font: Optional[UploadFile] = File(None), sub_font: Optional[UploadFile] = File(None),
+                   background: Optional[UploadFile] = File(None), logo: Optional[UploadFile] = File(None)):
+    parent = load(jid)
+    if parent["kind"] != "slice" or parent["status"] != "done":
+        raise HTTPException(409, "切片任务还没完成（视频全部切完后才能做竖屏成片）")
+    out = JOBS / jid / "out"
+    only = None
+    if chapters:
+        dirs = _chapter_dirs(out)
+        only = []
+        for x in chapters.split(","):
+            if x.strip().isdigit() and int(x) in dirs:
+                only.append(f"{dirs[int(x)].name}.mp4")
+    job = new_job("vertical", f"竖屏成片 {parent['name']}", {}, parent=jid)
+    assets = JOBS / job["id"] / "assets"
+    assets.mkdir()
+    pr = {"parent_out": str(out), "only": only, "title_color": title_color, "sub_color": sub_color,
+          "title_size": title_size, "sub_size": sub_size}
+    for key, up in (("font", title_font), ("sub_font", sub_font), ("background", background), ("logo", logo)):
+        if up is not None and up.filename:
+            p = assets / (key + Path(up.filename).suffix.lower())
+            p.write_bytes(await up.read())
+            pr[key] = str(p)
+    job["params"] = pr
+    save(job)
+    _q.put(job["id"])
+    return public(job)
+
+
+# ---------------------------------------------------------------- 其他
+@app.get("/healthz", summary="服务是否在线(不需要 Key)")
+def healthz():
+    return {"ok": True}
+
+
+@app.get("/v1/health", dependencies=[Depends(auth)], summary="环境检查（显卡/内存/模型/ffmpeg/Ollama 是否齐全）")
+def health():
+    rs = envcheck.check_all()
+    return {"ok": not any(r[0] == "bad" for r in rs), "checks": [{"status": s, "item": n, "message": m} for s, n, m in rs],
+            "queue_length": _q.qsize()}
+
+
+if __name__ == "__main__":
+    import uvicorn
+    if not _keys() and os.environ.get("SMARTSLICE_ALLOW_NO_AUTH") != "1":
+        sys.exit("没有配置 API Key：在 config.json 里写 \"api_keys\": [\"你的Key\"]，或设置环境变量 SMARTSLICE_API_KEYS。")
+    uvicorn.run(app, host=config._cfg.get("host", "0.0.0.0"), port=int(config._cfg.get("port", 8000)))

@@ -9,3 +9,7 @@ runtime/
 *.wav
 *.pcm
 *.ts
+code/config.json
+data/
+runtime/
+models/
