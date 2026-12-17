@@ -22,12 +22,15 @@ command -v fc-list >/dev/null || packages+=(fontconfig)
 if ! command -v fc-list >/dev/null || [[ -z "$(fc-list :lang=zh family 2>/dev/null)" ]]; then
   packages+=(fonts-noto-cjk)
 fi
-for pair in fastapi:python3-fastapi uvicorn:python3-uvicorn multipart:python3-python-multipart PIL:python3-pil; do
+for pair in fastapi:python3-fastapi uvicorn:python3-uvicorn PIL:python3-pil; do
   module="${pair%%:*}"; package="${pair#*:}"
   if ! python3 -c "import $module" >/dev/null 2>&1 && ! { [[ -x "$VENV/bin/python" ]] && "$VENV/bin/python" -c "import $module" >/dev/null 2>&1; }; then
     packages+=("$package")
   fi
 done
+if ! python3 code/multipart_support.py --module-only >/dev/null 2>&1 && ! { [[ -x "$VENV/bin/python" ]] && "$VENV/bin/python" code/multipart_support.py --module-only >/dev/null 2>&1; }; then
+  packages+=(python3-python-multipart)
+fi
 if [[ ! -x "$VENV/bin/python" ]]; then
   python3 -c 'import venv, ensurepip' >/dev/null 2>&1 || packages+=(python3-venv)
 fi
@@ -53,8 +56,13 @@ else
     python3 -c 'from pathlib import Path; import sys; p=Path(sys.argv[1]); p.write_text(p.read_text().replace("include-system-site-packages = false", "include-system-site-packages = true"))' "$VENV/pyvenv.cfg"
   fi
 fi
-if ! "$VENV/bin/python" -c 'import fastapi, uvicorn, multipart, PIL' >/dev/null 2>&1; then
+if ! "$VENV/bin/python" -c 'import fastapi, uvicorn, PIL' >/dev/null 2>&1; then
   "$VENV/bin/python" -m pip install --only-binary=:all: -r requirements.txt
 fi
+if ! "$VENV/bin/python" code/multipart_support.py >/dev/null 2>&1; then
+  echo "Installing compatible FastAPI and python-multipart in the project venv."
+  "$VENV/bin/python" -m pip install --only-binary=:all: --upgrade "fastapi>=0.110" "python-multipart>=0.0.18"
+fi
+"$VENV/bin/python" code/multipart_support.py
 "$VENV/bin/python" code/envcheck.py --local-only
 echo "Application dependencies checked. Configure model IDs and API keys before starting."

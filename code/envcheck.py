@@ -8,6 +8,7 @@ from pathlib import Path
 
 import config
 from flashrt_client import FlashRTClient, FlashRTError
+from multipart_support import multipart_module, upload_route
 
 def _run(args):
     try:
@@ -29,9 +30,15 @@ def check_model(kind):
 
 def check_all(models=("asr", "llm", "embedding")):
     results = [("ok" if sys.version_info >= (3, 11) else "bad", "Python", sys.version.split()[0])]
-    for module in ("fastapi", "uvicorn", "multipart", "PIL"):
+    for module in ("fastapi", "uvicorn", "PIL"):
         ok = importlib.util.find_spec(module) is not None
         results.append(("ok" if ok else "bad", module, "installed" if ok else "missing"))
+    try:
+        name = multipart_module()
+        upload_route()
+        results.append(("ok", "python-multipart", name + "; FastAPI upload route registered"))
+    except (ImportError, RuntimeError) as exc:
+        results.append(("bad", "python-multipart", str(exc)))
     for tool in ("ffmpeg", "ffprobe"):
         ok = bool(shutil.which(tool))
         results.append(("ok" if ok else "bad", tool, "available" if ok else "not found"))
