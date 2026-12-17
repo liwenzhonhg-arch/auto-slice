@@ -18,7 +18,9 @@ class ServiceUnavailable(FlashRTError):
     pass
 
 class RequestError(FlashRTError):
-    pass
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 class ResponseError(FlashRTError):
     pass
@@ -163,8 +165,8 @@ class FlashRTClient:
                 code = exc.code
                 exc.close()
                 retry = code == 429 or (data is None and code in (502, 503, 504))
-                error = (ServiceUnavailable if code in (502, 503, 504) else RequestError)(
-                    f"{kind} {path}: HTTP {code}; check endpoint and model configuration")
+                message = f"{kind} {path}: HTTP {code}; check endpoint and model configuration"
+                error = ServiceUnavailable(message) if code in (502, 503, 504) else RequestError(message, status=code)
             except (urllib.error.URLError, TimeoutError, OSError) as exc:
                 reason = getattr(exc, "reason", exc)
                 # A timed-out POST may already be running. Only retry failures

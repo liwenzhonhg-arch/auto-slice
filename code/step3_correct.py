@@ -6,7 +6,7 @@ import sys
 from pathlib import Path
 
 import config
-from flashrt_client import ResponseError
+from flashrt_client import RequestError, ResponseError
 from llm import chat, fit_text, fits, ContextLimitError
 from metrics import record
 from state import write_json, write_text
@@ -140,7 +140,10 @@ def main(work):
             return [batch[0]["text"]]
         try:
             return fix_batch(batch, previous, terms, g["topic"])
-        except (ResponseError, ContextLimitError) as exc:
+        except (ResponseError, ContextLimitError, RequestError) as exc:
+            if isinstance(exc, RequestError) and exc.status not in (413, 422):
+                record("correction_failure", ids=[s["id"] for s in batch], reason=str(exc))
+                raise
             if len(batch) == 1:
                 record("correction_failure", ids=[batch[0]["id"]], reason=str(exc))
                 raise
