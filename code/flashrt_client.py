@@ -23,6 +23,12 @@ class RequestError(FlashRTError):
 class ResponseError(FlashRTError):
     pass
 
+class JSONResponseError(ResponseError):
+    pass
+
+class BusinessResponseError(ResponseError):
+    pass
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -33,10 +39,66 @@ def _json_object(raw):
     try:
         obj = json.loads(raw.decode("utf-8"))
     except (UnicodeError, ValueError) as exc:
-        raise ResponseError("Invalid JSON response") from exc
+        raise JSONResponseError("Invalid JSON response") from exc
     if not isinstance(obj, dict):
-        raise ResponseError("Expected a JSON object")
+        raise BusinessResponseError("Expected a JSON object")
     return obj
+
+def performance(obj):
+    """Keep reported numeric performance fields and their original units."""
+    blocks = {}
+    for name in ("timing", "timings", "performance", "metrics", "usage"):
+        if isinstance(obj.get(name), dict):
+            blocks[name] = obj[name]
+    gateway = obj.get("x_gateway")
+    if isinstance(gateway, dict) and isinstance(gateway.get("provider"), dict):
+        blocks["provider"] = gateway["provider"]
+    direct = {k: v for k, v in obj.items() if k in (
+        "ttft_ms", "ttft_seconds", "ttft_s", "prefill_tps", "decode_tps",
+        "prefill_tokens_per_second", "decode_tokens_per_second", "e2e_seconds", "e2e_ms")}
+    if direct:
+        blocks["response"] = direct
+    def numeric_fields(value):
+        out = {}
+        for key, item in value.items():
+            if isinstance(item, dict):
+                nested = numeric_fields(item)
+                if nested:
+                    out[key] = nested
+            elif type(item) in (int, float) and math.isfinite(item) and item >= 0:
+                out[key] = item
+            elif key in ("unit", "units") and item in ("s", "ms", "tokens/s", "tokens_per_second"):
+                out[key] = item
+        return out
+    raw = {k: v for k, b in blocks.items() if (v := numeric_fields(b))}
+    aliases = {
+        "ttft_seconds": (("ttft_s", 1), ("ttft_seconds", 1), ("ttft_ms", .001)),
+        "prefill_tokens_per_second": (("prefill_tokens_per_second", 1), ("prefill_tps", 1),
+                                      ("prefill_tokens_per_sec", 1)),
+        "decode_tokens_per_second": (("decode_tokens_per_second", 1), ("decode_tps", 1),
+                                     ("decode_tokens_per_sec", 1)),
+        "server_e2e_seconds": (("e2e_seconds", 1), ("e2e_s", 1), ("e2e_ms", .001)),
+        "server_asr_seconds": (("asr_s", 1), ("asr_seconds", 1)),
+        "server_asr_rtf": (("asr_rtf", 1), ("rtf", 1)),
+    }
+    def lookup(tree, key):
+        if key in tree and type(tree[key]) in (int, float):
+            return tree[key]
+        for child in tree.values():
+            if isinstance(child, dict):
+                result = lookup(child, key)
+                if result is not None:
+                    return result
+        return None
+    result = {"raw": raw}
+    for field, names in aliases.items():
+        result[field] = None
+        for name, scale in names:
+            value = lookup(raw, name)
+            if value is not None:
+                result[field] = value * scale
+                break
+    return result
 
 def validate_vectors(vectors, count, dimension=None):
     if not isinstance(vectors, list) or len(vectors) != count:
@@ -87,10 +149,16 @@ class FlashRTClient:
                     raw = response.read(128 * 1024 * 1024 + 1)
                 if len(raw) > 128 * 1024 * 1024:
                     raise ResponseError("Response exceeds size limit")
-                obj = _json_object(raw)
                 record("http", service=kind, endpoint=path, attempt=attempt + 1,
                        elapsed_seconds=time.monotonic() - started, status="ok")
-                return obj
+                try:
+                    return _json_object(raw)
+                except JSONResponseError:
+                    record("json_error", service=kind, endpoint=path, layer="http")
+                    raise
+                except BusinessResponseError:
+                    record("validation_error", service=kind, endpoint=path, reason="Expected a JSON object")
+                    raise
             except urllib.error.HTTPError as exc:
                 code = exc.code
                 exc.close()
@@ -104,8 +172,6 @@ class FlashRTClient:
                 retry = data is None or isinstance(reason, (ConnectionRefusedError, socket.gaierror))
                 error = ServiceUnavailable(f"{kind} {path}: connection failed ({type(reason).__name__})")
             except ResponseError:
-                record("http", service=kind, endpoint=path, attempt=attempt + 1,
-                       elapsed_seconds=time.monotonic() - started, status="invalid_response")
                 raise
             record("http", service=kind, endpoint=path, attempt=attempt + 1,
                    elapsed_seconds=time.monotonic() - started, status=type(error).__name__)
@@ -169,19 +235,19 @@ class FlashRTClient:
             body["response_format"] = {"type": "json_object"}
         obj = self._post("llm", "/v1/chat/completions", body)
         if obj.get("model") and obj["model"] != self.cfg["llm_model"]:
-            raise ResponseError("Chat response model does not match the configured ID")
+            raise BusinessResponseError("Chat response model does not match the configured ID")
         choices = obj.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            raise ResponseError("Chat response has no choices")
+            raise BusinessResponseError("Chat response has no choices")
         message = choices[0].get("message")
         content = message.get("content") if isinstance(message, dict) else None
         if not isinstance(content, str) or not content.strip():
-            raise ResponseError("Chat response has no text content")
+            raise BusinessResponseError("Chat response has no text content")
         usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
         record("llm_usage", input_tokens=usage.get("prompt_tokens"), output_tokens=usage.get("completion_tokens"),
-               ttft_seconds=None, tokens_per_second=None, finish_reason=choices[0].get("finish_reason"))
+               **performance(obj), finish_reason=choices[0].get("finish_reason"))
         if choices[0].get("finish_reason") == "length":
-            raise ResponseError("Chat output reached the token limit")
+            raise BusinessResponseError("Chat output reached the token limit")
         return content
 
     def embeddings(self, texts, single=False):
@@ -203,5 +269,5 @@ class FlashRTClient:
                 raise ResponseError("Duplicate or out-of-range embedding index")
             ordered[i] = item.get("embedding")
         dim = validate_vectors(ordered, len(texts))
-        record("embedding_usage", texts=len(texts), dimension=dim)
+        record("embedding_usage", texts=len(texts), dimension=dim, **performance(obj))
         return ordered

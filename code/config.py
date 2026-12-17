@@ -22,6 +22,11 @@ DEFAULTS = {
     "request_timeout": 600,
     "http_retries": 2,
     "json_retries": 1,
+    "validation_retries": 1,
+    "correction_batch_size": 5,
+    "correction_domain": "general",
+    "custom_terms": [],
+    "custom_terms_file": "",
     "llm_max_tokens": 512,
     "llm_context_limit": 4096,
     "llm_response_format": "none",
@@ -84,7 +89,33 @@ def load_config():
         raise ValueError("Retry limits out of range")
     if cfg["llm_response_format"] not in ("none", "json_object"):
         raise ValueError("llm_response_format must be none or json_object")
+    if type(cfg["validation_retries"]) is not int or not 0 <= cfg["validation_retries"] <= 3:
+        raise ValueError("validation_retries must be between 0 and 3")
+    if type(cfg["correction_batch_size"]) is not int or not 1 <= cfg["correction_batch_size"] <= 50:
+        raise ValueError("correction_batch_size must be between 1 and 50")
+    if cfg["correction_domain"] not in ("general", "technology", "medical"):
+        raise ValueError("correction_domain must be general, technology or medical")
+    if not isinstance(cfg["custom_terms"], list) or any(not isinstance(t, str) or not t.strip() for t in cfg["custom_terms"]):
+        raise ValueError("custom_terms must contain nonempty strings")
+    target = cfg["default_target"]
+    if target is not None and (not isinstance(target, list) or len(target) != 2
+            or any(type(x) not in (int, float) or not 0 < x < float("inf") for x in target)
+            or target[0] >= target[1]):
+        raise ValueError("default_target must be null or [min_seconds, max_seconds]")
     return cfg
+
+def correction_terms():
+    """Read optional local terms without sending file paths to the model."""
+    terms = list(_cfg["custom_terms"])
+    if _cfg["custom_terms_file"]:
+        path = Path(_cfg["custom_terms_file"]).expanduser()
+        if not path.is_absolute():
+            path = ROOT / path
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, list) or any(not isinstance(t, str) or not t.strip() for t in data):
+            raise ValueError("custom_terms_file must contain a JSON array of nonempty strings")
+        terms.extend(data)
+    return list(dict.fromkeys(t.strip() for t in terms))
 
 _cfg = load_config()
 

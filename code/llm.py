@@ -3,7 +3,7 @@ import json
 import re
 
 import config
-from flashrt_client import FlashRTClient, ResponseError
+from flashrt_client import FlashRTClient, ResponseError, JSONResponseError, BusinessResponseError
 from metrics import record
 
 class ContextLimitError(ValueError):
@@ -40,12 +40,12 @@ def parse_json(content):
     try:
         result = json.loads(text)
     except ValueError as exc:
-        raise ResponseError("Chat returned invalid JSON") from exc
+        raise JSONResponseError("Chat returned invalid JSON") from exc
     if not isinstance(result, dict):
-        raise ResponseError("Chat JSON must be an object")
+        raise BusinessResponseError("Chat JSON must be an object")
     return result
 
-def chat(prompt, system="", json_mode=True, num_ctx=None, timeout=None):
+def chat(prompt, system="", json_mode=True, num_ctx=None, timeout=None, validate=None, operation="chat"):
     messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
     if json_mode and config._cfg["llm_response_format"] == "none":
         messages[-1]["content"] += JSON_INSTRUCTION
@@ -56,14 +56,29 @@ def chat(prompt, system="", json_mode=True, num_ctx=None, timeout=None):
     client = FlashRTClient()
     if timeout is not None:
         client = FlashRTClient(dict(config._cfg, request_timeout=timeout))
-    for attempt in range(int(config._cfg["json_retries"]) + 1):
-        content = client.chat(messages, json_mode)
-        if not json_mode:
-            return content
+    json_failures = validation_failures = 0
+    while True:
         try:
-            return parse_json(content)
-        except ResponseError:
-            record("json_error", attempt=attempt + 1)
-            if attempt == config._cfg["json_retries"]:
+            content = client.chat(messages, json_mode)
+            if not json_mode:
+                return content
+            result = parse_json(content)
+        except JSONResponseError as exc:
+            json_failures += 1
+            record("json_error", operation=operation, attempt=json_failures, reason=str(exc), layer="chat")
+            if json_failures > config._cfg["json_retries"]:
                 raise
-    raise AssertionError("unreachable")
+            continue
+        except BusinessResponseError as exc:
+            error = exc
+        else:
+            if validate is None:
+                return result
+            try:
+                return validate(result)
+            except ResponseError as exc:
+                error = exc
+        validation_failures += 1
+        record("validation_error", operation=operation, attempt=validation_failures, reason=str(error))
+        if validation_failures > config._cfg["validation_retries"]:
+            raise error
