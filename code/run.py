@@ -106,6 +106,7 @@ def identity(video, target):
                    "sources": sources("step3_correct.py", "term_fixes.json", "llm.py", "flashrt_client.py"),
                    "settings": scoped(settings, "llm"), "domain": config._cfg["correction_domain"],
                    "terms": config.correction_terms(), "batch_size": config._cfg["correction_batch_size"],
+                   "mode": config._cfg["correction_mode"], "output": config._cfg["correction_output"],
                    "retries": [config._cfg["json_retries"], config._cfg["validation_retries"]]}
     contract = embedding_contract()
     stages["4"] = {"upstream": digest_data(stages["3"]), "sources": sources("step4_chapters.py", "segmenter.py"),
@@ -157,6 +158,7 @@ def summary(work, video, out, state):
             if p.suffix == ".mp4" and p.is_file():
                 outputs.append({"file": str(p.relative_to(out)), "bytes": p.stat().st_size})
     data = {"status": state["status"], "failed_stage": state.get("failed_stage"),
+            "created_at": state.get("created"),
             "video": {"name": video.name, "bytes": video.stat().st_size, "sha256": state["identity"]["video_sha256"],
                       "duration_seconds": video_events[-1].get("duration_seconds") if video_events else None},
             "models": {k: config._cfg[k + "_model"] for k in ("asr", "llm", "embedding")},
@@ -164,6 +166,12 @@ def summary(work, video, out, state):
             "resumed": state.get("resumed", False), "requests": stats,
             "asr": {"audio_seconds": audio[-1].get("duration_seconds") if audio else None,
                     "segments": audio[-1].get("segments") if audio else None,
+                    "inference_attempts": len([e for e in requests if e.get("service") == "asr"]),
+                    "cache_hits": events_by_kind.get("asr_cache_hit", 0),
+                    "silence_skips": events_by_kind.get("asr_silence", 0),
+                    "invalid_responses": events_by_kind.get("asr_invalid", 0),
+                    "alignment_retries": events_by_kind.get("asr_retry", 0),
+                    "timestamp_fallbacks": events_by_kind.get("asr_fallback", 0),
                     "audio_extract_seconds": sum(e["elapsed_seconds"] for e in extracts if not e.get("cached")),
                     "new_audio_seconds": duration, "application_seconds": wall,
                     "application_rtf": wall / duration if duration else None,
@@ -179,7 +187,10 @@ def summary(work, video, out, state):
                     "tokens_per_second": mean(usage, "decode_tokens_per_second"),
                     "server_e2e_seconds": mean(usage, "server_e2e_seconds"),
                     "json_errors": events_by_kind.get("json_error", 0),
-                    "validation_errors": events_by_kind.get("validation_error", 0)},
+                    "validation_errors": events_by_kind.get("validation_error", 0),
+                    "correction_splits": events_by_kind.get("correction_fallback", 0),
+                    "correction_empty_batches": events_by_kind.get("correction_empty", 0),
+                    "correction_rejections": events_by_kind.get("correction_rejected", 0)},
             "embedding": embeds, "event_counts": events_by_kind,
             "outputs": {"video_count": len(outputs), "video_bytes": sum(p["bytes"] for p in outputs), "videos": outputs},
             "video_events": [e for e in events if e.get("kind") in ("subtitle_export", "video_encode", "vertical")],
@@ -261,9 +272,10 @@ def main(argv=None):
                 record("stage_cache_hit", stage_number=n)
                 print("已完成，跳过。", flush=True)
                 continue
-            check_models(models)
+            check_models(() if n == 3 and config._cfg["correction_mode"] == "off" else models)
             cmd = [sys.executable, str(HERE / script)]
             cmd += [str(video), str(work)] if n == 1 else ([str(video), str(work), str(out)] if n == 5 else [str(work)])
+            started_at = time.time()
             start = time.monotonic()
             try:
                 if n == 4:
@@ -293,7 +305,8 @@ def main(argv=None):
                 status = "failed"
                 raise
             finally:
-                state["stage_runs"].append({"stage": n, "name": name, "seconds": time.monotonic()-start, "status": status})
+                state["stage_runs"].append({"stage": n, "name": name, "started_at": started_at,
+                                            "ended_at": time.time(), "seconds": time.monotonic()-start, "status": status})
                 write_json(state_path, state)
             print(f"（{name} 用时 {time.monotonic()-start:.1f} 秒）", flush=True)
         state["status"] = "done" if args.stop_after == 5 else "paused"

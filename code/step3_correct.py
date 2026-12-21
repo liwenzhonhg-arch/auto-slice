@@ -40,9 +40,9 @@ def normalize_id(value):
     raise ResponseError("Invalid correction ID")
 
 
-def validate_fixed(result, batch):
+def validate_fixed(result, batch, sparse=False):
     fixed = result.get("fixed")
-    if not isinstance(fixed, list) or len(fixed) != len(batch):
+    if not isinstance(fixed, list) or (not sparse and len(fixed) != len(batch)) or len(fixed) > len(batch):
         raise ResponseError("Correction count does not match input")
     ids, texts = [], []
     for item in fixed:
@@ -53,8 +53,14 @@ def validate_fixed(result, batch):
         if not isinstance(text, str) or not text.strip():
             raise ResponseError("Invalid correction text")
         texts.append(text)
-    if len(set(ids)) != len(ids) or ids != [s["id"] for s in batch]:
+    expected = [s["id"] for s in batch]
+    if len(set(ids)) != len(ids) or any(i not in expected for i in ids):
+        raise ResponseError("Correction IDs are duplicate or unknown")
+    if not sparse and ids != expected:
         raise ResponseError("Correction IDs do not match input order")
+    if sparse:
+        updates = dict(zip(ids, texts))
+        return [updates.get(s["id"], s["text"]) for s in batch]
     return texts
 
 
@@ -68,14 +74,25 @@ def validate_glossary(g):
 
 def correction_prompt(batch, context, terms, topic):
     rows = "\n".join(f"{s['id']}\t{s['text']}" for s in batch)
+    sparse = config._cfg["correction_output"] == "sparse"
+    instruction = ("只输出有错误并已修改的句子；没有修改时输出空数组。" if sparse else
+                   "没有明显错误就原样输出，保留每个编号及输入顺序，每个编号只输出一次。")
+    if config._cfg["correction_mode"] == "fast":
+        return f"""领域：{DOMAINS[config._cfg['correction_domain']]}; 主题：{topic}
+术语：{'、'.join(terms)}
+上文（仅参考）：{context}
+请纠正下面语音识别错误。{instruction}不改写、不补全。
+输入（编号<TAB>文本）：
+{rows}
+只输出JSON：{{"fixed":[{{"id":编号,"text":"纠正后的整句"}}]}}"""
     return f"""领域：{DOMAINS[config._cfg['correction_domain']]}
 主题：{topic}
 参考术语表：{'、'.join(terms)}
 上文（仅供参考，不要输出）：{context}
 
 请纠正下面每句话里的语音识别错字。结合上下文和术语表判断发音相近的词。
-没有明显错误就原样输出，不改变意思，不润色，不补全截断的句子。
-保留每个编号及输入顺序，每个编号只输出一次。
+{instruction}
+不改变意思，不润色，不补全截断的句子。
 输入（编号<TAB>文本）：
 {rows}
 
@@ -88,12 +105,19 @@ def fix_batch(batch, previous, terms, topic):
         selected.pop()
     make = lambda context: correction_prompt(batch, context, selected, topic)
     context = fit_text(previous[::-1], lambda p: make(p[::-1]), SYS)[::-1]
-    return chat(make(context), SYS, validate=lambda r: validate_fixed(r, batch), operation="correction")
+    return chat(make(context), SYS, validate=lambda r: validate_fixed(r, batch, config._cfg["correction_output"] == "sparse"), operation="correction")
 
 
 def main(work):
     work = Path(work)
     body = [json.loads(l) for l in (work / "body.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    if config._cfg["correction_mode"] == "off":
+        rows = [dict(s, raw=s["text"], raw0=s["text"]) for s in body]
+        write_text(work / "body_fixed.jsonl", "\n".join(json.dumps(s, ensure_ascii=False) for s in rows))
+        write_text(work / "corrections.txt", "")
+        write_json(work / "glossary.json", {"topic": "correction disabled", "terms": []})
+        record("correction_skipped", reason="mode off", sentences=len(rows))
+        return
     gpath = work / "glossary.json"
     if gpath.exists():
         g = validate_glossary(json.loads(gpath.read_text(encoding="utf-8")))
@@ -164,6 +188,8 @@ def main(work):
                 record("correction_budget", batch_size=len(batch), reason="context budget")
             previous = "".join(x["text"] for x in out[-2:])
             texts = corrected(batch, previous)
+            if config._cfg["correction_output"] == "sparse" and all(s["text"] == t for s, t in zip(batch, texts)):
+                record("correction_empty", ids=[s["id"] for s in batch], reason="review for missed corrections")
             for s, new in zip(batch, texts):
                 old = s["text"]
                 ratio = difflib.SequenceMatcher(None, old, new).ratio()

@@ -121,6 +121,8 @@ def parse_transcript(obj, length):
     if not isinstance(raw_words, list):
         raise ResponseError("Invalid ASR words")
     words = [_span(w, length) for w in raw_words]
+    if any(w["end"] <= w["start"] for w in words):
+        raise ResponseError("ASR returned invalid word timestamps")
     raw_segments = obj.get("segments") or []
     if not isinstance(raw_segments, list):
         raise ResponseError("Invalid ASR segments")
@@ -222,12 +224,27 @@ def main(video=None, work=None):
             try:
                 silent = write_clip(wav, name, a, b)
                 if silent:
+                    record("asr_silence", segment=i, duration_seconds=b-a)
                     parsed = {"segments": [], "words": [], "timing_source": "silence"}
                 else:
                     t = time.monotonic()
-                    obj = client.transcribe(name)
+                    for attempt in range(config._cfg["asr_alignment_retries"] + 1):
+                        obj = client.transcribe(name)
+                        try:
+                            parsed = parse_transcript(obj, b - a)
+                            break
+                        except ResponseError as exc:
+                            record("asr_invalid", segment=i, attempt=attempt + 1, reason=str(exc))
+                            if attempt < config._cfg["asr_alignment_retries"]:
+                                record("asr_retry", segment=i, reason=str(exc))
+                                continue
+                            text = obj.get("text") if isinstance(obj, dict) else None
+                            if not config._cfg["asr_allow_chunk_fallback"] or not isinstance(text, str) or not text.strip():
+                                raise
+                            parsed = {"segments": [{"start": 0.0, "end": b-a, "text": text}],
+                                      "words": [], "timing_source": "chunk_estimate"}
+                            record("asr_fallback", segment=i, reason=str(exc), timing_source="chunk_estimate")
                     elapsed = time.monotonic() - t
-                    parsed = parse_transcript(obj, b - a)
                     perf = performance(obj)
                     server_asr = perf["server_asr_seconds"]
                     server_rtf = perf["server_asr_rtf"]

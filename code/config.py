@@ -24,6 +24,8 @@ DEFAULTS = {
     "json_retries": 1,
     "validation_retries": 1,
     "correction_batch_size": 5,
+    "correction_mode": "standard",
+    "correction_output": "full",
     "correction_domain": "general",
     "custom_terms": [],
     "custom_terms_file": "",
@@ -38,6 +40,8 @@ DEFAULTS = {
     "asr_min_silence": 0.35,
     "asr_noise_db": -35,
     "asr_language": "zh",
+    "asr_alignment_retries": 1,
+    "asr_allow_chunk_fallback": False,
     "host": "127.0.0.1",
     "port": 8000,
     "api_keys": [],
@@ -93,6 +97,14 @@ def load_config():
         raise ValueError("validation_retries must be between 0 and 3")
     if type(cfg["correction_batch_size"]) is not int or not 1 <= cfg["correction_batch_size"] <= 50:
         raise ValueError("correction_batch_size must be between 1 and 50")
+    if type(cfg["asr_alignment_retries"]) is not int or not 0 <= cfg["asr_alignment_retries"] <= 3:
+        raise ValueError("asr_alignment_retries must be between 0 and 3")
+    if type(cfg["asr_allow_chunk_fallback"]) is not bool:
+        raise ValueError("asr_allow_chunk_fallback must be boolean")
+    if cfg["correction_mode"] not in ("standard", "fast", "off"):
+        raise ValueError("correction_mode must be standard, fast or off")
+    if cfg["correction_output"] not in ("full", "sparse"):
+        raise ValueError("correction_output must be full or sparse")
     if cfg["correction_domain"] not in ("general", "technology", "medical"):
         raise ValueError("correction_domain must be general, technology or medical")
     if not isinstance(cfg["custom_terms"], list) or any(not isinstance(t, str) or not t.strip() for t in cfg["custom_terms"]):
