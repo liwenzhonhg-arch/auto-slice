@@ -111,12 +111,12 @@ def fix_batch(batch, previous, terms, topic):
 def main(work):
     work = Path(work)
     body = [json.loads(l) for l in (work / "body.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-    if config._cfg["correction_mode"] == "off":
+    if not body or config._cfg["correction_mode"] == "off":
         rows = [dict(s, raw=s["text"], raw0=s["text"]) for s in body]
         write_text(work / "body_fixed.jsonl", "\n".join(json.dumps(s, ensure_ascii=False) for s in rows))
         write_text(work / "corrections.txt", "")
         write_json(work / "glossary.json", {"topic": "correction disabled", "terms": []})
-        record("correction_skipped", reason="mode off", sentences=len(rows))
+        record("correction_skipped", reason="no speech" if not body else "mode off", sentences=len(rows))
         return
     gpath = work / "glossary.json"
     if gpath.exists():

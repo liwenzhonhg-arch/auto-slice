@@ -79,15 +79,24 @@ def explain(parts, score):
 def make_plan(work):
     work = Path(work)
     S = [json.loads(l) for l in (work / "body_fixed.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-    P = pauses(S, work / "audio.wav")
-    E = segmenter.embed([s["text"] for s in S], work / "embeddings.json")
     import step1_asr as a1
     total = a1.duration(work / "audio.wav")
     opt = work / "options.json"
-    target = json.loads(opt.read_text(encoding="utf-8")).get("target") if opt.exists() else None
+    options = json.loads(opt.read_text(encoding="utf-8")) if opt.exists() else {}
+    target = options.get("target")
+    mode = options.get("chapter_mode", "semantic" if target is None else config._cfg["chapter_mode"])
+    if mode == "semantic":
+        target = None
+    if not S:
+        write_json(work / "embeddings.json", {"identity": None, "emb": [], "reason": "no speech"})
+        write_json(work / "chapter_plan.json", {"starts": [], "notes": [], "total": total, "target": target,
+                   "mode": mode, "target_warnings": [{"start": 0, "end": total, "reason": "无语音，无法评估语义边界"}]})
+        return
+    P = pauses(S, work / "audio.wav")
+    E = segmenter.embed([s["text"] for s in S], work / "embeddings.json")
     if target:
         print(f"按目标时长分章：每段 {target[0] // 60}～{target[1] / 60:g} 分钟", flush=True)
-    chosen = segmenter.choose(S, P, E, total, target=target)
+    chosen = segmenter.choose(S, P, E, total, target=target, mode=mode)
     warnings = []
     if target:
         edges = [0.0] + [S[k]["start"] for k, _, _ in chosen] + [total]
@@ -105,18 +114,24 @@ def make_plan(work):
         if sc < LOW_SCORE: weak.append(f"综合得分偏低({sc:.2f})")
         if weak:
             why += "；低置信度：" + "，".join(weak) + "，建议人工确认"
-        notes.append({"refined": S[k]["id"], "pause": round(parts["pause"], 2), "score": round(sc, 2), "reason": why})
+        notes.append({"refined": S[k]["id"], "pause": round(parts["pause"], 2), "score": round(sc, 2),
+                      "semantic_depth_z": parts.get("depth_z"), "timing_precision": S[k].get("timing_precision", S[k].get("timing_source", "unknown")),
+                      "reason": why})
         print(f"切点 {tm(S[k]['start'])} 句{S[k]['id']}  {why}", flush=True)
     starts = [0] + [k for k, _, _ in chosen]
     write_json(work / "chapter_plan.json", {"starts": starts, "notes": notes, "total": total,
-                                           "target": target, "target_warnings": warnings})
+                                           "target": target, "mode": mode, "target_warnings": warnings})
     print("分章切点已保存。", flush=True)
 
-def describe_plan(work):
+def describe_plan(work, generate=True):
     work = Path(work)
     S = [json.loads(l) for l in (work / "body_fixed.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     plan = json.loads((work / "chapter_plan.json").read_text(encoding="utf-8"))
     starts, notes, total = plan["starts"], plan["notes"], plan["total"]
+    if not S and not starts:
+        write_json(work / "chapters.json", {"chapters": [{"idx": 1, "title": "无语音", "summary": "未检测到语音",
+                   "start_id": 0, "end_id": -1, "start": 0.0, "end": total}], "refine_notes": notes})
+        return
     if not starts or starts[0] != 0 or any(a >= b for a, b in zip(starts, starts[1:])) or starts[-1] >= len(S):
         raise ValueError("Invalid chapter plan")
     chapters = []
@@ -126,7 +141,9 @@ def describe_plan(work):
         text = "".join(s["text"] for s in seg)
         key = digest_data({"text": text, "model": config.inference_identity()})
         cache = work / "chapter_descriptions" / (key + ".json")
-        if cache.exists():
+        if not generate:
+            title, summary = f"章节{n + 1:02d}", "未生成导读"
+        elif cache.exists():
             desc = json.loads(cache.read_text(encoding="utf-8"))
             title, summary = desc["title"], desc["summary"]
             if not isinstance(title, str) or not title or not isinstance(summary, str) or not summary:
@@ -150,9 +167,9 @@ def describe_plan(work):
 
 if __name__ == "__main__":
     work, phase = sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "all"
-    if phase not in ("all", "plan", "describe"):
+    if phase not in ("all", "plan", "describe", "plain"):
         raise ValueError("Unknown chapter phase")
-    if phase != "describe":
+    if phase not in ("describe", "plain"):
         make_plan(work)
     if phase != "plan":
-        describe_plan(work)
+        describe_plan(work, generate=phase != "plain")

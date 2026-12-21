@@ -41,6 +41,8 @@ DEFAULTS = {
     "asr_noise_db": -35,
     "asr_language": "zh",
     "asr_alignment_retries": 1,
+    "asr_split_depth": 1,
+    "asr_split_min_seconds": 8.0,
     "asr_allow_chunk_fallback": False,
     "host": "127.0.0.1",
     "port": 8000,
@@ -49,6 +51,7 @@ DEFAULTS = {
     "log_dir": str(ROOT / "data" / "logs"),
     "allowed_input_dirs": [],
     "default_target": [120, 210],
+    "chapter_mode": "balanced",
     "max_upload_gb": 20,
 }
 
@@ -99,6 +102,10 @@ def load_config():
         raise ValueError("correction_batch_size must be between 1 and 50")
     if type(cfg["asr_alignment_retries"]) is not int or not 0 <= cfg["asr_alignment_retries"] <= 3:
         raise ValueError("asr_alignment_retries must be between 0 and 3")
+    if type(cfg["asr_split_depth"]) is not int or not 0 <= cfg["asr_split_depth"] <= 3:
+        raise ValueError("asr_split_depth must be between 0 and 3")
+    if type(cfg["asr_split_min_seconds"]) not in (int, float) or not 1 <= cfg["asr_split_min_seconds"] <= 300:
+        raise ValueError("asr_split_min_seconds must be between 1 and 300")
     if type(cfg["asr_allow_chunk_fallback"]) is not bool:
         raise ValueError("asr_allow_chunk_fallback must be boolean")
     if cfg["correction_mode"] not in ("standard", "fast", "off"):
@@ -109,6 +116,8 @@ def load_config():
         raise ValueError("correction_domain must be general, technology or medical")
     if not isinstance(cfg["custom_terms"], list) or any(not isinstance(t, str) or not t.strip() for t in cfg["custom_terms"]):
         raise ValueError("custom_terms must contain nonempty strings")
+    if cfg["chapter_mode"] not in ("balanced", "strict", "semantic"):
+        raise ValueError("chapter_mode must be balanced, strict or semantic")
     target = cfg["default_target"]
     if target is not None and (not isinstance(target, list) or len(target) != 2
             or any(type(x) not in (int, float) or not 0 < x < float("inf") for x in target)

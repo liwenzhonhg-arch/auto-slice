@@ -136,7 +136,7 @@ THRESHOLD = 1.5       # 综合分达到这个值才当切点
 MAX_DENSITY = 150.0   # 平均每章至少这么多秒(防止切太碎)
 
 
-def choose(S, P, E, total=None, target=None):
+def choose(S, P, E, total=None, target=None, mode="balanced"):
     """返回 [(k, score, parts)]，k 为章节起始句的下标(不含第 0 句)。
     按综合分从高到低选，分数不够不选，保证最短章长；过长的章再补切点。"""
     if not S:
@@ -158,6 +158,17 @@ def choose(S, P, E, total=None, target=None):
             break
         if ok(k):
             chosen.append((k, sc, parts))
+    if mode == "semantic" or target is None:
+        return sorted(chosen)
+    if mode == "strict":
+        # Sentence boundaries only. Infeasible inputs remain explicit warnings;
+        # never invent a timestamp to meet the requested duration.
+        eligible = [x for x in scored if S[x[0]]["start"] >= S[x[0]-1]["end"]]
+        selected = strict_sentence_plan(S, eligible, target[0], target[1], total)
+        if selected is not None:
+            return selected
+        allowed = {x[0] for x in eligible}
+        return rebalance(S, eligible, [x for x in chosen if x[0] in allowed], target[0], target[1], total)
     # 过长的章补切点
     while True:
         bounds = sorted([0] + [c[0] for c in chosen])
@@ -175,6 +186,32 @@ def choose(S, P, E, total=None, target=None):
     if target:
         chosen = target_plan(S, scored, chosen, target[0], target[1], total)
     return sorted(chosen)
+
+
+def strict_sentence_plan(S, scored, lo, hi, total):
+    """Find a globally feasible path, preferring high-scoring real sentence boundaries."""
+    candidates = sorted((x for x in scored if 0 < S[x[0]]["start"] < total),
+                        key=lambda x: S[x[0]]["start"])
+    times = [0.0] + [S[x[0]]["start"] for x in candidates] + [total]
+    best, parent = [-float("inf")] * len(times), [None] * len(times)
+    best[0] = 0.0
+    for j in range(1, len(times)):
+        left = bisect.bisect_left(times, times[j]-hi-1e-6, 0, j)
+        right = bisect.bisect_right(times, times[j]-lo+1e-6, left, j)
+        for i in range(left, right):
+            if best[i] == -float("inf"):
+                continue
+            gain = 0 if j == len(times)-1 else candidates[j-1][1] - 2.5
+            if best[i] + gain > best[j]:
+                best[j], parent[j] = best[i]+gain, i
+    if parent[-1] is None:
+        return None
+    selected, j = [], parent[-1]
+    while j:
+        k, score, parts = candidates[j-1]
+        selected.append((k, score, dict(parts, forced=score < THRESHOLD)))
+        j = parent[j]
+    return sorted(selected)
 
 
 def target_plan(S, scored, chosen, lo, hi, total):
@@ -204,15 +241,15 @@ def target_plan(S, scored, chosen, lo, hi, total):
         return sorted(selected)
     # Some sentence boundaries cannot satisfy both limits. Preserve the
     # semantic plan and add the best available boundaries to long chapters.
-    return rebalance(S, scored, chosen, lo, hi)
+    return rebalance(S, scored, chosen, lo, hi, total)
 
 
-def rebalance(S, scored, chosen, lo, hi):
+def rebalance(S, scored, chosen, lo, hi, total=None):
     """把章长调到 [lo, hi] 秒：过长的在章内挑得分最高(且尽量居中)的句子边界再切；
     过短的并到相邻章(去掉两侧里得分较低的那个切点)，合并后不超过 hi。
     新切的点 parts['forced']=True，表示是为凑时长切的，话题未必变化。"""
     chosen = sorted(chosen)
-    t_first, t_last = S[0]["start"], S[-1]["end"]
+    t_first, t_last = 0.0, total if total is not None else S[-1]["end"]
     floor = lo
 
     def edges():

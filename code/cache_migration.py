@@ -12,6 +12,10 @@ from state import digest_data, digest_file, write_json, write_text
 from subtitles import sentence_words
 
 HERE = Path(__file__).resolve().parent
+# SHA-256 of the exact source files at V2 commit 2472795.
+V2_ASR_SOURCES = {"step1_asr.py": "eee305759ceaf2859e2d924f0cad6431c11fdc60ae2f5a3eacb19ca46b7ebedb",
+                  "state.py": "a4823ce4681d38e10f38624a841c3867e9f9a3d1c19844dfcde5de5773405ad2"}
+V3_ASR_OPTIONS = {"asr_alignment_retries", "asr_allow_chunk_fallback", "asr_split_depth", "asr_split_min_seconds"}
 LEGACY = {
     "step1_asr.py": "2a76bc20dfa80bdb3ed0015e4f9a16863446fb5bfa19adc03a612fee224f4d87",
     "segmenter.py": "b5af3838b4ba04d9cb6915529bac72ec9ea531cd378d1201796ddf02c235e6cd",
@@ -99,19 +103,29 @@ def import_caches(source_out, work, identity):
         emb_compatible = all(hashes.get(k) == LEGACY[k] for k in ("segmenter.py", "flashrt_client.py"))
     elif version == 2:
         settings = old.get("inference", {})
-        asr_compatible = old.get("stages", {}).get("1") == identity["stages"]["1"]
+        old_stage = old.get("stages", {}).get("1", {})
+        new_stage = identity["stages"]["1"]
+        v2_import = (old_stage.get("sources") == V2_ASR_SOURCES
+                     and old_stage.get("client") == new_stage.get("client")
+                     and old_stage.get("words") == new_stage.get("words")
+                     and old_stage.get("settings") == scoped(settings, "asr"))
+        asr_compatible = old_stage == new_stage or v2_import
         emb_compatible = old.get("embedding_contract") == identity["embedding_contract"]
     else:
         raise ValueError("Unsupported cache source format")
+    v2_import = version == 2 and locals().get("v2_import", False) and old_stage != new_stage
+    old_asr = scoped(settings, "asr")
+    new_asr = scoped(current, "asr")
+    settings_match = old_asr == new_asr or (v2_import and old_asr == {k: v for k, v in new_asr.items() if k not in V3_ASR_OPTIONS})
     report = {}
     legacy_embedding_sha256 = None
     names = ("audio.wav", "segments.json", "sentences.jsonl")
-    if not asr_compatible or scoped(settings, "asr") != scoped(current, "asr"):
+    if not asr_compatible or not settings_match:
         report["asr"] = "重新运行，ASR 实现或模型配置不同"
     elif not verified_outputs(source, "stage_1.json", names):
         report["asr"] = "重新运行，阶段产物哈希不匹配或缺失"
     else:
-        expected = digest_data({"video_sha256": identity["video_sha256"], "asr": scoped(current, "asr"), "format": 1})
+        expected = digest_data({"video_sha256": identity["video_sha256"], "asr": old_asr, "format": 1})
         if read(source / "asr_identity.json") != expected:
             raise ValueError("ASR cache identity does not match source job")
         with wave.open(str(source / "audio.wav"), "rb") as wav:
@@ -122,6 +136,8 @@ def import_caches(source_out, work, identity):
         if not rows or any(r.get("id") != i or not isinstance(r.get("text"), str) or not r["text"].strip()
                            or not 0 <= r["start"] < r["end"] <= duration + .01 for i, r in enumerate(rows)):
             raise ValueError("Invalid cached ASR sentences")
+        if any(b["start"] < a["start"] for a, b in zip(rows, rows[1:])):
+            raise ValueError("Cached ASR sentences are out of order")
         bounds = read(source / "segments.json")
         if not isinstance(bounds, list) or any(not 0 <= a < b <= duration + .01 for a, b in bounds):
             raise ValueError("Invalid cached ASR segment bounds")
@@ -131,11 +147,17 @@ def import_caches(source_out, work, identity):
             except (OSError, ValueError, KeyError, TypeError):
                 pass
         work.mkdir(parents=True, exist_ok=True)
-        for name in ("audio.wav", "segments.json", "asr_identity.json"):
+        for name in ("audio.wav", "segments.json"):
             shutil.copy2(source / name, work / name)
+        write_json(work / "asr_identity.json", digest_data({"video_sha256": identity["video_sha256"], "asr": new_asr, "format": 1}))
+        if v2_import:
+            # Historical files do not prove that timestamps were not patched on K3.
+            for row in rows:
+                row["timing_precision"] = "unknown_legacy"
+                row.pop("words", None)
         write_text(work / "sentences.jsonl", "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in rows))
         write_json(work / "stage_1.json", {"outputs": {n: digest_file(work / n) for n in names}})
-        report["asr"] = "已校验并复用"
+        report["asr"] = "已校验并复用；历史时间戳精度未知" if v2_import else "已校验并复用"
     embedding_marker = next((m for m in ("stage_4_plan.json", "stage_4.json")
                              if verified_outputs(source, m, ("embeddings.json",))), None)
     if not emb_compatible or scoped(settings, "embedding") != scoped(current, "embedding"):

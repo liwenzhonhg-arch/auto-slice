@@ -83,3 +83,5 @@ python code/run.py "$VIDEO" "$NEW_OUT" --reuse-from "$OLD_OUT"
 本地模拟测试不能确认 K3 推理速度、实际显存或内存占用及三个模型同时驻留的可行性。部署后需按真实服务帮助和返回数据完成验收。
 
 原项目来自 [rainiko06/auto-slice](https://github.com/rainiko06/auto-slice)。
+
+V3 开发候选的音频时间戳、缓存迁移和测试说明见 [V3 测试与交接](docs/V3_HANDOVER.md)。该分支尚未通过 K3 实机验收。

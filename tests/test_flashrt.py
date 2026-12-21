@@ -153,6 +153,44 @@ class FlashRTTests(unittest.TestCase):
         return p
 
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+    def test_silent_audio_exports_without_llm_or_embedding(self):
+        folder, video, _, env = self.fixture("silent_pipeline")
+        audio = folder / "silent.wav"
+        with wave.open(str(audio), "wb") as f:
+            f.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+            f.writeframes(b"\0\0" * 32000)
+        self.server.offline = {"llm", "embedding"}
+        out = folder / "silent_out"
+        self.run_cli(audio, out, env)
+        result = json.loads((out / "timestamps.json").read_text(encoding="utf-8"))
+        self.assertEqual(result["chapters"][0]["start_seconds"], 0)
+        self.assertEqual(result["chapters"][0]["end_seconds"], 2)
+        self.assertTrue(result["chapters"][0]["warnings"])
+        self.assertEqual((out / "subtitles.srt").read_text(encoding="utf-8"), "")
+        self.run_cli(audio, out, env)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
+    def test_audio_timestamp_pipeline_and_resume(self):
+        folder, video, _, env = self.fixture("audio_pipeline")
+        audio = folder / "original.flac"
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(video), "-vn", str(audio)], check=True)
+        env["FLASHRT_CORRECTION_MODE"] = "off"
+        self.server.offline = {"llm"}
+        out = folder / "audio_out"
+        self.run_cli(audio, out, env)
+        for filename in ("timestamps.json", "timestamps.csv", "subtitles.srt", "transcript.txt", "review_report.md", "task_metrics.json"):
+            self.assertTrue((out / filename).is_file(), filename)
+        result = json.loads((out / "timestamps.json").read_text(encoding="utf-8"))
+        self.assertEqual(result["source"]["name"], "original.flac")
+        self.assertEqual(result["chapters"][0]["start_seconds"], 0)
+        self.assertFalse(list(out.rglob("*.mp4")))
+        state = json.loads((out / "_中间文件" / "job_state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["status"], "done")
+        calls = len(self.server.calls)
+        self.run_cli(audio, out, env)
+        self.assertEqual(len(self.server.calls), calls)
+
+    @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
     def test_pipeline_phases_resume_and_identity(self):
         folder, video, _, env = self.fixture("pipeline")
         out = folder / "out"
@@ -268,6 +306,25 @@ class FlashRTTests(unittest.TestCase):
                 time.sleep(0.5)
             self.assertEqual(state["status"], "done", str(state))
             self.assertEqual(request("/v1/jobs/" + second, method="DELETE")["deleted"], second)
+            audio = folder / "source-name.flac"
+            subprocess.run(["ffmpeg", "-v", "error", "-y", "-i", str(video), "-vn", str(audio)], check=True)
+            audio_body = (f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"source-name.flac\"\r\n"
+                          "Content-Type: audio/flac\r\n\r\n").encode() + audio.read_bytes() + f"\r\n--{boundary}--\r\n".encode()
+            third = request("/v1/jobs", audio_body, content_type="multipart/form-data; boundary=" + boundary)["id"]
+            deadline = time.monotonic() + 180
+            while True:
+                state = request("/v1/jobs/" + third)
+                if state["status"] in ("done", "failed", "cancelled"):
+                    break
+                if time.monotonic() > deadline:
+                    self.fail("Audio job timed out")
+                time.sleep(0.5)
+            self.assertEqual(state["status"], "done", str(state) + str(request("/v1/jobs/" + third + "/log")))
+            listing = request("/v1/jobs/" + third + "/chapters")
+            self.assertTrue(listing["timestamps_only"])
+            self.assertTrue(listing["chapters"])
+            self.assertIn("timestamps.json", listing["files"])
+            self.assertEqual(state["params"]["source_name"], "source-name.flac")
         finally:
             proc.terminate()
             try:

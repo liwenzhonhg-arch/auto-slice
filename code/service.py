@@ -87,7 +87,7 @@ def auth(authorization: Optional[str] = Header(None)):
 
 
 # ---------------------------------------------------------------- 任务存取
-_lock = threading.Lock()
+_lock = threading.RLock()
 _q = queue.Queue()
 _procs = {}            # job_id -> 正在跑的子进程
 _cancel = set()
@@ -115,7 +115,8 @@ def jdir(jid):
 
 
 def load(jid):
-    return json.loads((jdir(jid) / "job.json").read_text(encoding="utf-8"))
+    with _lock:
+        return json.loads((jdir(jid) / "job.json").read_text(encoding="utf-8"))
 
 
 def save(job):
@@ -127,11 +128,12 @@ def save(job):
 
 
 def update(jid, **kw):
-    job = load(jid)
-    job.update(kw)
-    job["updated"] = time.time()
-    save(job)
-    return job
+    with _lock:
+        job = load(jid)
+        job.update(kw)
+        job["updated"] = time.time()
+        save(job)
+        return job
 
 
 def new_job(kind, name, params, parent=None):
@@ -174,7 +176,12 @@ def _do_slice(job):
     jid, pr = job["id"], job["params"]
     out = JOBS / jid / "out"
     jf = JOBS / jid / "run_job.json"
-    jf.write_text(json.dumps({"video": pr["video"], "out": str(out), "target": pr.get("target")}, ensure_ascii=False), encoding="utf-8")
+    jf.write_text(json.dumps({"video": pr["video"], "out": str(out), "target": pr.get("target"),
+                              "source_name": pr.get("source_name"), "source_id": pr.get("source_id"),
+                              "timestamps_only": pr.get("timestamps_only", False),
+                              "descriptions": pr.get("descriptions", False),
+                              "no_subtitles": pr.get("no_subtitles", False),
+                              "chapter_mode": pr.get("chapter_mode")}, ensure_ascii=False), encoding="utf-8")
 
     def on_line(line):
         m = re.match(r"=== (\d)/5 ", line)
@@ -192,6 +199,8 @@ def _do_slice(job):
             update(jid, progress=int(40 * int(m.group(1)) / max(int(m.group(2)), 1)))
 
     rc = _run_cmd(jid, [sys.executable, str(HERE / "run.py"), str(jf)], on_line)
+    if rc == 0 and (out / "timestamps.json").is_file():
+        update(jid, text_ready=True)
     return rc
 
 
@@ -284,7 +293,11 @@ async def create_job(file: Optional[UploadFile] = File(None, description="视频
                      video_path: Optional[str] = Form(None, description="服务器上已有的视频路径（需在 allowed_input_dirs 里）"),
                      video_url: Optional[str] = Form(None, description="http/https 视频链接，服务器自己下载"),
                      target: Optional[str] = Form(None, description='每段目标时长，如 "120-210"（秒，默认 2~3.5 分钟）；"none" 按话题自然分'),
-                     name: Optional[str] = Form(None, description="任务名（可选）")):
+                     name: Optional[str] = Form(None, description="任务名（可选）"),
+                     timestamps_only: bool = Form(False), descriptions: bool = Form(False),
+                     no_subtitles: bool = Form(False), chapter_mode: Optional[str] = Form(None)):
+    if chapter_mode not in (None, "balanced", "strict", "semantic"):
+        raise HTTPException(400, "invalid chapter_mode")
     if sum(x is not None for x in (file, video_path, video_url)) != 1:
         raise HTTPException(400, "file / video_path / video_url 三选一")
     if video_url is not None and not _valid_video_url(video_url):
@@ -292,7 +305,9 @@ async def create_job(file: Optional[UploadFile] = File(None, description="视频
     tgt = _parse_target(target)
     source_name = (file.filename if file else Path(video_path).name if video_path is not None
                    else Path(urlsplit(video_url).path).name or "video")
-    job = new_job("slice", name or source_name, {"target": tgt})
+    job = new_job("slice", name or source_name, {"target": tgt, "source_name": source_name,
+                  "timestamps_only": timestamps_only, "descriptions": descriptions,
+                  "no_subtitles": no_subtitles, "chapter_mode": chapter_mode})
     job["status"] = "uploading"
     save(job)
     jid, d = job["id"], JOBS / job["id"]
@@ -407,6 +422,16 @@ def chapters(jid: str, with_srt: bool = True):
         return {"ready": False, "chapters": []}
     data = json.loads(cj.read_text(encoding="utf-8"))
     notes = data.get("refine_notes", [])
+    timestamps = out / "timestamps.json"
+    if timestamps.is_file():
+        exported = json.loads(timestamps.read_text(encoding="utf-8"))
+        by_index = {r["index"]: r for r in exported["chapters"]}
+        return {"ready": True, "text_ready": True, "timestamps_only": True,
+                "files": [name for name in ("timestamps.csv", "timestamps.json", "transcript.txt", "subtitles.srt", "review_report.md", "task_metrics.json") if (out / name).is_file()],
+                "chapters": [{"idx": c["idx"], "start": c["start"], "end": c["end"], "title": c["title"],
+                              "summary": c["summary"], "needs_review": bool(by_index[c["idx"]]["warnings"]),
+                              "warnings": by_index[c["idx"]]["warnings"], "video": None}
+                             for c in data["chapters"]]}
     dirs = _chapter_dirs(out)
     res = []
     for c in data["chapters"]:

@@ -30,7 +30,7 @@ def extract_audio(video, wav):
         return
     src = video
     tmp = wav.with_name("audio.partial.wav")
-    r = run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-vn", "-ac", "1", "-ar", "16000",
+    r = run(["ffmpeg", "-y", "-v", "error", "-i", str(src), "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000",
              "-c:a", "pcm_s16le", str(tmp)])
     if r.returncode or not tmp.exists():
         tmp.unlink(missing_ok=True)
@@ -169,6 +169,58 @@ def parse_transcript(obj, length):
         raise ResponseError("ASR segments do not cover the transcript text")
     return {"segments": spans, "words": words, "timing_source": source}
 
+def transcribe_interval(client, wav, a, b, chunks, segment, depth=0):
+    """Retry malformed responses, then split; never represent estimates as word timing."""
+    fd, name = tempfile.mkstemp(suffix=".wav", dir=chunks)
+    os.close(fd)
+    try:
+        if write_clip(wav, name, a, b):
+            record("asr_silence", segment=segment, duration_seconds=b-a)
+            return {"segments": [], "words": [], "timing_source": "silence"}
+        obj = None
+        for attempt in range(config._cfg["asr_alignment_retries"] + 1):
+            start = time.monotonic()
+            obj = client.transcribe(name)
+            elapsed = time.monotonic() - start
+            perf = performance(obj)
+            server_asr = perf["server_asr_seconds"]
+            record("asr_chunk", duration_seconds=b-a, elapsed_seconds=elapsed,
+                   application_rtf=elapsed/(b-a), server_asr_seconds=server_asr,
+                   server_asr_rtf=perf["server_asr_rtf"],
+                   server_reported_e2e_seconds=perf["server_e2e_seconds"], performance_raw=perf["raw"])
+            try:
+                parsed = parse_transcript(obj, b-a)
+                if parsed["timing_source"] == "chunk":
+                    raise ResponseError("ASR response has no reliable sentence alignment")
+                return parsed
+            except ResponseError as exc:
+                reason = str(exc)
+                record("asr_invalid", segment=segment, attempt=attempt+1, reason=reason)
+                if attempt < config._cfg["asr_alignment_retries"]:
+                    record("asr_retry", segment=segment, reason=reason)
+        if depth < config._cfg["asr_split_depth"] and b-a >= config._cfg["asr_split_min_seconds"]:
+            mid = (a+b)/2
+            record("asr_split", segment=segment, start=a, end=b, reason=reason)
+            left = transcribe_interval(client, wav, a, mid, chunks, segment, depth+1)
+            right = transcribe_interval(client, wav, mid, b, chunks, segment, depth+1)
+            merged = {"segments": [], "words": [], "timing_source": "split"}
+            for part, offset in ((left, 0), (right, mid-a)):
+                for item in part["segments"]:
+                    merged["segments"].append(dict(item, start=item["start"]+offset, end=item["end"]+offset,
+                                                   timing_source=item.get("timing_source", part["timing_source"])))
+                for word in part["words"]:
+                    merged["words"].append(dict(word, start=word["start"]+offset, end=word["end"]+offset))
+            return merged
+        text = obj.get("text") if isinstance(obj, dict) else None
+        if not config._cfg["asr_allow_chunk_fallback"] or not isinstance(text, str) or not text.strip():
+            raise ResponseError(reason)
+        record("asr_fallback", segment=segment, reason=reason, timing_source="chunk_estimate")
+        return {"segments": [{"start": 0.0, "end": b-a, "text": text}], "words": [],
+                "timing_source": "chunk_estimate"}
+    finally:
+        Path(name).unlink(missing_ok=True)
+
+
 def main(video=None, work=None):
     if video is None:
         video, work = Path(sys.argv[1]), Path(sys.argv[2])
@@ -219,56 +271,21 @@ def main(video=None, work=None):
             parsed = cached["result"]
             record("asr_cache_hit", segment=i)
         else:
-            fd, name = tempfile.mkstemp(suffix=".wav", dir=chunks)
-            os.close(fd)
-            try:
-                silent = write_clip(wav, name, a, b)
-                if silent:
-                    record("asr_silence", segment=i, duration_seconds=b-a)
-                    parsed = {"segments": [], "words": [], "timing_source": "silence"}
-                else:
-                    t = time.monotonic()
-                    for attempt in range(config._cfg["asr_alignment_retries"] + 1):
-                        obj = client.transcribe(name)
-                        try:
-                            parsed = parse_transcript(obj, b - a)
-                            break
-                        except ResponseError as exc:
-                            record("asr_invalid", segment=i, attempt=attempt + 1, reason=str(exc))
-                            if attempt < config._cfg["asr_alignment_retries"]:
-                                record("asr_retry", segment=i, reason=str(exc))
-                                continue
-                            text = obj.get("text") if isinstance(obj, dict) else None
-                            if not config._cfg["asr_allow_chunk_fallback"] or not isinstance(text, str) or not text.strip():
-                                raise
-                            parsed = {"segments": [{"start": 0.0, "end": b-a, "text": text}],
-                                      "words": [], "timing_source": "chunk_estimate"}
-                            record("asr_fallback", segment=i, reason=str(exc), timing_source="chunk_estimate")
-                    elapsed = time.monotonic() - t
-                    perf = performance(obj)
-                    server_asr = perf["server_asr_seconds"]
-                    server_rtf = perf["server_asr_rtf"]
-                    if server_rtf is None and server_asr is not None:
-                        server_rtf = server_asr / (b-a)
-                    record("asr_chunk", duration_seconds=b-a, elapsed_seconds=elapsed,
-                           application_rtf=elapsed/(b-a), server_asr_seconds=server_asr,
-                           server_asr_rtf=server_rtf, server_reported_e2e_seconds=perf["server_e2e_seconds"],
-                           performance_raw=perf["raw"],
-                           timing_source=parsed["timing_source"])
-                write_json(p, {"identity": identity, "bounds": [a, b], "result": parsed})
-            finally:
-                Path(name).unlink(missing_ok=True)
+            parsed = transcribe_interval(client, wav, a, b, chunks, i)
+            write_json(p, {"identity": identity, "bounds": [a, b], "result": parsed})
         aligned = sentence_words(parsed["segments"], parsed.get("words", []))
         for item, words in zip(parsed["segments"], aligned):
             row = {"id": len(sentences), "start": round(a + item["start"], 3),
                    "end": round(a + item["end"], 3), "text": item["text"],
-                   "timing_source": parsed["timing_source"]}
-            if words:
+                   "timing_source": item.get("timing_source", parsed["timing_source"])}
+            if words and row["timing_source"] != "chunk_estimate":
                 row["words"] = [dict(w, start=round(a+w["start"], 3), end=round(a+w["end"], 3)) for w in words]
             sentences.append(row)
         print(f"进度 {i+1}/{len(segs)}", flush=True)
+    if any(b["start"] < a["start"] for a, b in zip(sentences, sentences[1:])):
+        raise ValueError("ASR sentences are out of order across chunks")
     if not sentences:
-        raise ValueError("No speech was found in the input audio")
+        record("asr_no_speech", reason="all analyzed chunks were silent")
     write_text(work / "sentences.jsonl", "".join(json.dumps(s, ensure_ascii=False) + "\n" for s in sentences))
     print("DONE", flush=True)
 

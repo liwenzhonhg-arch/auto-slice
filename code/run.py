@@ -39,9 +39,28 @@ def resolve_target(job, minimum=None, maximum=None, semantic_only=False):
         raise ValueError("Invalid target duration")
     return target
 
+def media_type(path):
+    result = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "stream=codec_type:stream_disposition=attached_pic",
+                             "-of", "json", str(path)], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    if result.returncode:
+        raise ValueError("Cannot probe input media: " + result.stderr[-300:])
+    streams = json.loads(result.stdout).get("streams", [])
+    if not any(x.get("codec_type") == "audio" for x in streams):
+        raise ValueError("Input has no audio stream")
+    video = any(x.get("codec_type") == "video" and not x.get("disposition", {}).get("attached_pic", 0)
+                for x in streams)
+    return "video" if video else "audio"
+
+
 def stage_outputs(work, number, video, out):
     if number < 5:
         return [work / name for name in STAGES[number][3]]
+    options = load_json(work / "options.json") if (work / "options.json").exists() else {}
+    if options.get("timestamps_only"):
+        names = ["timestamps.csv", "timestamps.json", "transcript.txt", "review_report.md"]
+        if options.get("subtitles", True):
+            names.append("subtitles.srt")
+        return [out / name for name in names]
     chapters = load_json(work / "chapters.json")["chapters"]
     files = [out / "复核报告.md"]
     for c in chapters:
@@ -65,7 +84,7 @@ def valid_stage(work, number, video, out):
         paths = stage_outputs(work, number, video, out)
         if number == 5:
             # User-editable captions and titles may change after export.
-            return all(p.is_file() and (p.stat().st_size > 0 or p.suffix == ".txt") for p in paths)
+            return all(p.is_file() and (p.stat().st_size > 0 or p.suffix in (".txt", ".srt")) for p in paths)
         return hashes(paths) == stored["outputs"] and stored["outputs"] is not None
     except (ValueError, OSError, KeyError):
         return False
@@ -91,7 +110,7 @@ def execute(cmd, stage):
     if result.returncode:
         raise RuntimeError(f"Stage {stage} exited with code {result.returncode}")
 
-def identity(video, target):
+def identity(video, target, chapter_mode=None, output_options=None):
     from cache_migration import embedding_contract, scoped, symbols
     settings = config.inference_identity()
     def sources(*names):
@@ -111,8 +130,12 @@ def identity(video, target):
     contract = embedding_contract()
     stages["4"] = {"upstream": digest_data(stages["3"]), "sources": sources("step4_chapters.py", "segmenter.py"),
                    "embedding_contract": contract, "settings": scoped(settings, "embedding"),
-                   "llm": scoped(settings, "llm"), "target": target}
+                   "llm": scoped(settings, "llm"), "target": target, "chapter_mode": chapter_mode or config._cfg["chapter_mode"]}
     stages["5"] = {"upstream": digest_data(stages["4"]), "sources": sources("step5_export.py", "subtitles.py", "titles.py")}
+    stages["4"]["output_options"] = output_options or {}
+    stages["5"]["output_options"] = output_options or {}
+    if output_options and output_options.get("timestamps_only"):
+        stages["5"]["audio_export"] = digest_file(HERE / "audio_export.py")
     return {"format": 2, "video_sha256": digest_file(video), "target": target, "inference": settings,
             "stages": stages, "embedding_contract": contract}
 
@@ -157,20 +180,41 @@ def summary(work, video, out, state):
         for p in stage_outputs(work, 5, video, out):
             if p.suffix == ".mp4" and p.is_file():
                 outputs.append({"file": str(p.relative_to(out)), "bytes": p.stat().st_size})
+    plan = load_json(work / "chapter_plan.json") if (work / "chapter_plan.json").exists() else None
+    chapter_data = load_json(work / "chapters.json") if (work / "chapters.json").exists() else None
+    chapters = chapter_data.get("chapters", []) if chapter_data else []
+    target = plan.get("target") if plan else None
+    in_target = sum(target[0] <= c["end"]-c["start"] <= target[1] for c in chapters) if target else None
+    audio_seconds = audio[-1].get("duration_seconds") if audio else None
+    audio_duration_source = "application_event" if audio_seconds is not None else "unavailable"
+    if audio_seconds is None and (work / "audio.wav").exists():
+        import wave
+        with wave.open(str(work / "audio.wav"), "rb") as wav:
+            audio_seconds = wav.getnframes() / wav.getframerate()
+        audio_duration_source = "decoded_wav_metadata"
+    active = sum(r["seconds"] for r in state["stage_runs"])
     data = {"status": state["status"], "failed_stage": state.get("failed_stage"),
             "created_at": state.get("created"),
             "video": {"name": video.name, "bytes": video.stat().st_size, "sha256": state["identity"]["video_sha256"],
                       "duration_seconds": video_events[-1].get("duration_seconds") if video_events else None},
             "models": {k: config._cfg[k + "_model"] for k in ("asr", "llm", "embedding")},
-            "stage_runs": state["stage_runs"], "active_seconds": sum(r["seconds"] for r in state["stage_runs"]),
+            "stage_runs": state["stage_runs"], "active_seconds": active,
+            "successful_stage_seconds": sum(r["seconds"] for r in state["stage_runs"] if r.get("status") == "done"),
+            "active_to_audio_ratio": active / audio_seconds if audio_seconds else None,
+            "cache_import": load_json(work / "cache_import.json") if (work / "cache_import.json").exists() else None,
+            "chapters": {"count": len(chapters), "target": target, "within_target": in_target,
+                         "duration_compliance": in_target / len(chapters) if in_target is not None and chapters else None,
+                         "low_confidence_cuts": sum("低置信度" in n.get("reason", "") for n in (plan.get("notes", []) if plan else [])),
+                         "warnings": plan.get("target_warnings", []) if plan else None},
             "resumed": state.get("resumed", False), "requests": stats,
-            "asr": {"audio_seconds": audio[-1].get("duration_seconds") if audio else None,
-                    "segments": audio[-1].get("segments") if audio else None,
+            "asr": {"audio_seconds": audio_seconds, "audio_duration_source": audio_duration_source,
+                    "segments": audio[-1].get("segments") if audio else (len(load_json(work / "segments.json")) if (work / "segments.json").exists() else None),
                     "inference_attempts": len([e for e in requests if e.get("service") == "asr"]),
                     "cache_hits": events_by_kind.get("asr_cache_hit", 0),
                     "silence_skips": events_by_kind.get("asr_silence", 0),
                     "invalid_responses": events_by_kind.get("asr_invalid", 0),
                     "alignment_retries": events_by_kind.get("asr_retry", 0),
+                    "splits": events_by_kind.get("asr_split", 0),
                     "timestamp_fallbacks": events_by_kind.get("asr_fallback", 0),
                     "audio_extract_seconds": sum(e["elapsed_seconds"] for e in extracts if not e.get("cached")),
                     "new_audio_seconds": duration, "application_seconds": wall,
@@ -207,6 +251,10 @@ def main(argv=None):
                         help="Run only the embedding plan or LLM description part of stage 4")
     parser.add_argument("--target-min", type=float, help="Minimum chapter duration in seconds")
     parser.add_argument("--target-max", type=float, help="Maximum chapter duration in seconds")
+    parser.add_argument("--timestamps-only", action="store_true", help="Export timestamps without encoding video")
+    parser.add_argument("--descriptions", action="store_true", help="Generate chapter titles and descriptions with LLM")
+    parser.add_argument("--no-subtitles", action="store_true", help="Do not export SRT in timestamps-only mode")
+    parser.add_argument("--chapter-mode", choices=("balanced", "strict", "semantic"), help="Chapter planning mode")
     parser.add_argument("--semantic-only", action="store_true", help="Disable duration targets")
     parser.add_argument("--reuse-from", type=Path, help="Import verified ASR and embedding caches from an older output directory")
     args = parser.parse_args(argv)
@@ -228,12 +276,23 @@ def main(argv=None):
         target = resolve_target(job, args.target_min, args.target_max, args.semantic_only)
     except ValueError as exc:
         parser.error(str(exc))
+    chapter_mode = "semantic" if args.semantic_only or target is None else (args.chapter_mode or job.get("chapter_mode") or config._cfg["chapter_mode"])
+    if chapter_mode not in ("balanced", "strict", "semantic"):
+        parser.error("Invalid chapter mode")
+    if chapter_mode == "semantic":
+        target = None
+    detected = media_type(video)
+    output_options = {"timestamps_only": bool(args.timestamps_only or job.get("timestamps_only") or detected == "audio"),
+                      "descriptions": bool(args.descriptions or job.get("descriptions")),
+                      "subtitles": not (args.no_subtitles or job.get("no_subtitles", False)),
+                      "source_name": job.get("source_name") or video.name,
+                      "source_id": job.get("source_id") or None}
     out = out or video.parent / ("输出_" + video.stem)
     work = out / "_中间文件"
     state_path = work / "job_state.json"
     if out.exists() and not state_path.exists() and any(out.iterdir()):
         raise ValueError("Output directory is not empty and has no verified job state; choose a new output directory")
-    ident = identity(video, target)
+    ident = identity(video, target, chapter_mode, output_options)
     if state_path.exists():
         if args.reuse_from:
             parser.error("--reuse-from requires a new output directory")
@@ -253,7 +312,7 @@ def main(argv=None):
                 parser.error("Cache source and destination must differ")
             import_caches(args.reuse_from, work, ident)
         write_json(state_path, state)
-    write_json(work / "options.json", {"target": target})
+    write_json(work / "options.json", {"target": target, "chapter_mode": chapter_mode, **output_options})
     for n in range(1, args.from_stage):
         if not valid_stage(work, n, video, out):
             raise ValueError(f"Stage {n} is incomplete; resume from that stage")
@@ -272,7 +331,10 @@ def main(argv=None):
                 record("stage_cache_hit", stage_number=n)
                 print("已完成，跳过。", flush=True)
                 continue
-            check_models(() if n == 3 and config._cfg["correction_mode"] == "off" else models)
+            no_speech = (work / "body.jsonl").is_file() and not (work / "body.jsonl").stat().st_size
+            check_models(() if n == 3 and (config._cfg["correction_mode"] == "off" or no_speech) else models)
+            if n == 5 and output_options["timestamps_only"]:
+                script = "audio_export.py"
             cmd = [sys.executable, str(HERE / script)]
             cmd += [str(video), str(work)] if n == 1 else ([str(video), str(work), str(out)] if n == 5 else [str(work)])
             started_at = time.time()
@@ -282,7 +344,8 @@ def main(argv=None):
                     if not valid_plan(work):
                         if args.chapter_phase == "describe":
                             raise ValueError("Chapter plan is incomplete; run the plan phase first")
-                        check_models(("embedding",))
+                        if not no_speech:
+                            check_models(("embedding",))
                         execute(cmd + ["plan"], "4-plan")
                         plan_hashes = hashes([work / "embeddings.json", work / "chapter_plan.json"])
                         if plan_hashes is None:
@@ -291,8 +354,10 @@ def main(argv=None):
                     if args.chapter_phase == "plan":
                         status = "done"
                         break
-                    check_models(("llm",))
-                    execute(cmd + ["describe"], "4-describe")
+                    describe = not output_options["timestamps_only"] or output_options["descriptions"]
+                    if describe and not no_speech:
+                        check_models(("llm",))
+                    execute(cmd + ["describe" if describe else "plain"], "4-describe")
                 else:
                     execute(cmd, n)
                 paths = stage_outputs(work, n, video, out)
