@@ -73,7 +73,11 @@ def main(video, work, outdir):
         stems.append(stem)
         cdir = outdir / stem          # 每章一个文件夹，方便整个拿去做竖屏成片或交给别人
         cdir.mkdir(exist_ok=True)
-        seg = [s for s in S if c["start_id"] <= s["id"] <= c["end_id"]]
+        if ch.get("cuts") is not None:
+            from strict_chapters import chapter_sentences
+            seg = chapter_sentences(S, ch["cuts"], c["start"], c["end"])
+        else:
+            seg = [s for s in S if c["start_id"] <= s["id"] <= c["end_id"]]
         # 字幕和标题是给人工复核修改的：已存在(可能被人改过)就不覆盖
         if not (cdir / f"{stem}.srt").exists():
             (cdir / f"{stem}.srt").write_text(make_srt(seg, c["start"], c["end"]), encoding="utf-8")
@@ -88,12 +92,12 @@ def main(video, work, outdir):
     rep += ["## 切点复核（切点依据：模型判断话题切换 + 真实停顿时长校验）", ""]
     # 只列实际成为章节起点的切点（被合并掉的候选切点不列）
     for c in chapters[1:]:
-        nt = next((x for x in notes if x["refined"] == c["start_id"]), None)
+        nt = next((x for x in notes if x.get("time") == c["start"]), None) if ch.get("cuts") is not None else next((x for x in notes if x["refined"] == c["start_id"]), None)
         if nt is None:
             rep.append(f"- 切点 {tm(c['start'])}（句{c['start_id']}）[无切点记录，请人工确认]")
             continue
         flag = "⚠ 低置信度，请人工确认" if "低置信度" in nt["reason"] else "OK"
-        rep.append(f"- 切点 {tm(c['start'])}（句{c['start_id']}，前停顿 {nt['pause']} 秒）[{flag}]")
+        rep.append(f"- 切点 {tm(c['start'])}（句{c['start_id']}，前停顿 {nt.get('pause')} 秒）[{flag}]")
     rep += ["", "## 字幕说明", "字幕来自语音识别，经程序自动纠错（改动见 work/corrections.txt）。专业术语仍可能有错字，上线前请抽查。", ""]
     (outdir / "复核报告.md").write_text(NL.join(rep), encoding="utf-8")
     record("subtitle_export", chapters=len(chapters), elapsed_seconds=time.monotonic()-text_started)

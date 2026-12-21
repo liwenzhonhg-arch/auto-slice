@@ -15,6 +15,8 @@ HERE = Path(__file__).resolve().parent
 # SHA-256 of the exact source files at V2 commit 2472795.
 V2_ASR_SOURCES = {"step1_asr.py": "eee305759ceaf2859e2d924f0cad6431c11fdc60ae2f5a3eacb19ca46b7ebedb",
                   "state.py": "a4823ce4681d38e10f38624a841c3867e9f9a3d1c19844dfcde5de5773405ad2"}
+V3_PREVIOUS_ASR_SOURCES = {"step1_asr.py": "380cf7e958e9980166eaf790aa89c871e100454bae289f290dc5947d9af123de",
+                           "state.py": V2_ASR_SOURCES["state.py"]}
 V3_ASR_OPTIONS = {"asr_alignment_retries", "asr_allow_chunk_fallback", "asr_split_depth", "asr_split_min_seconds"}
 LEGACY = {
     "step1_asr.py": "2a76bc20dfa80bdb3ed0015e4f9a16863446fb5bfa19adc03a612fee224f4d87",
@@ -105,12 +107,13 @@ def import_caches(source_out, work, identity):
         settings = old.get("inference", {})
         old_stage = old.get("stages", {}).get("1", {})
         new_stage = identity["stages"]["1"]
-        v2_import = (old_stage.get("sources") == V2_ASR_SOURCES
+        v2_import = (old_stage.get("sources") in (V2_ASR_SOURCES, V3_PREVIOUS_ASR_SOURCES)
                      and old_stage.get("client") == new_stage.get("client")
                      and old_stage.get("words") == new_stage.get("words")
                      and old_stage.get("settings") == scoped(settings, "asr"))
         asr_compatible = old_stage == new_stage or v2_import
-        emb_compatible = old.get("embedding_contract") == identity["embedding_contract"]
+        emb_compatible = old.get("embedding_contract") in (identity["embedding_contract"],
+            "49c008c423d240b22508ee3b3885a43d750ab8b8c8f865559109b7b417dca371")
     else:
         raise ValueError("Unsupported cache source format")
     v2_import = version == 2 and locals().get("v2_import", False) and old_stage != new_stage
@@ -172,7 +175,7 @@ def import_caches(source_out, work, identity):
         validate_vectors(vectors, len(vectors))
         work.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / "embeddings.json", work / "embeddings.json")
-        if version == 1:
+        if version == 1 or old.get("embedding_contract") != identity.get("embedding_contract"):
             legacy_embedding_sha256 = digest_file(work / "embeddings.json")
         report["embedding"] = "已导入，分章时继续核对纠错文本和模型身份"
     work.mkdir(parents=True, exist_ok=True)

@@ -19,10 +19,10 @@ def tm(s):
     return f"{int(s // 60):02d}:{int(s % 60):02d}"
 
 
-def pauses(S, wav):
+def pauses(S, wav, sil=None):
     """每句句首之前的真实停顿时长(秒)，来自音频静音检测。"""
     import step1_asr as a1
-    sil = a1.silences(wav)
+    sil = a1.silences(wav) if sil is None else sil
     out = {}
     for s in S:
         best = 0.0
@@ -89,17 +89,28 @@ def make_plan(work):
         target = None
     if not S:
         write_json(work / "embeddings.json", {"identity": None, "emb": [], "reason": "no speech"})
-        write_json(work / "chapter_plan.json", {"starts": [], "notes": [], "total": total, "target": target,
+        cuts = None
+        if mode == "strict" and target:
+            from strict_chapters import strict_cuts
+            cuts = strict_cuts([], {}, [], a1.silences(work / "audio.wav"), total, target)
+        notes = [{"time": c["time"], "kind": c["kind"], "refined": None, "score": None,
+                  "pause": c["pause"], "reason": "低置信度：在检测到的静音中切分，需复核"} for c in (cuts or [])]
+        write_json(work / "chapter_plan.json", {"starts": [], "cuts": cuts, "notes": notes, "total": total, "target": target,
                    "mode": mode, "target_warnings": [{"start": 0, "end": total, "reason": "无语音，无法评估语义边界"}]})
         return
-    P = pauses(S, work / "audio.wav")
+    sil = a1.silences(work / "audio.wav")
+    P = pauses(S, work / "audio.wav", sil)
     E = segmenter.embed([s["text"] for s in S], work / "embeddings.json")
     if target:
         print(f"按目标时长分章：每段 {target[0] // 60}～{target[1] / 60:g} 分钟", flush=True)
-    chosen = segmenter.choose(S, P, E, total, target=target, mode=mode)
+    cuts = None
+    if mode == "strict" and target:
+        from strict_chapters import strict_cuts
+        cuts = strict_cuts(S, P, E, sil, total, target)
+    chosen = segmenter.choose(S, P, E, total, target=target, mode=mode) if cuts is None else []
     warnings = []
     if target:
-        edges = [0.0] + [S[k]["start"] for k, _, _ in chosen] + [total]
+        edges = [0.0] + ([c["time"] for c in cuts] if cuts is not None else [S[k]["start"] for k, _, _ in chosen]) + [total]
         for a, b in zip(edges, edges[1:]):
             if b - a < target[0] - 0.01 or b - a > target[1] + 0.01:
                 warning = {"start": a, "end": b, "reason": "可用句子边界无法满足目标时长或切点置信度限制"}
@@ -119,7 +130,21 @@ def make_plan(work):
                       "reason": why})
         print(f"切点 {tm(S[k]['start'])} 句{S[k]['id']}  {why}", flush=True)
     starts = [0] + [k for k, _, _ in chosen]
-    write_json(work / "chapter_plan.json", {"starts": starts, "notes": notes, "total": total,
+    if cuts is not None:
+        notes = []
+        for cut in cuts:
+            kind = cut["kind"]
+            precision = (S[cut["index"]].get("timing_precision", S[cut["index"]].get("timing_source", "unknown"))
+                         if "index" in cut else "detected_silence")
+            weak = (kind != "sentence" or cut.get("score", 0) < LOW_SCORE
+                    or precision in ("unknown", "unknown_legacy", "chunk", "chunk_estimate"))
+            detail = ("句子边界" if kind == "sentence" else
+                      "按词级时间戳拆分句子" if kind == "word" else "在检测到的静音中切分")
+            reason = ("低置信度：" + detail + "，需复核") if weak else detail
+            notes.append({"time": cut["time"], "kind": kind, "refined": S[cut["index"]]["id"] if "index" in cut else None,
+                          "score": cut.get("score"), "pause": cut.get("pause"), "timing_precision": precision,
+                          "semantic_depth_z": cut.get("parts", {}).get("depth_z"), "reason": reason})
+    write_json(work / "chapter_plan.json", {"starts": starts, "cuts": cuts, "notes": notes, "total": total,
                                            "target": target, "mode": mode, "target_warnings": warnings})
     print("分章切点已保存。", flush=True)
 
@@ -128,9 +153,40 @@ def describe_plan(work, generate=True):
     S = [json.loads(l) for l in (work / "body_fixed.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     plan = json.loads((work / "chapter_plan.json").read_text(encoding="utf-8"))
     starts, notes, total = plan["starts"], plan["notes"], plan["total"]
-    if not S and not starts:
+    if not S and not starts and plan.get("cuts") is None:
         write_json(work / "chapters.json", {"chapters": [{"idx": 1, "title": "无语音", "summary": "未检测到语音",
                    "start_id": 0, "end_id": -1, "start": 0.0, "end": total}], "refine_notes": notes})
+        return
+    cuts = plan.get("cuts")
+    if cuts is not None:
+        from strict_chapters import chapter_sentences
+        edges = [0.0] + [c["time"] for c in cuts] + [total]
+        if any(a >= b for a, b in zip(edges, edges[1:])):
+            raise ValueError("Invalid chapter cut times")
+        chapters = []
+        for n, (a, b) in enumerate(zip(edges, edges[1:])):
+            seg = chapter_sentences(S, cuts, a, b)
+            text = "".join(s["text"] for s in seg)
+            if not text:
+                title, summary = "静音", "该时间范围没有识别到语音。"
+            elif not generate:
+                title, summary = f"章节{n+1:02d}", "未生成导读"
+            else:
+                key = digest_data({"text": text, "model": config.inference_identity()})
+                cache = work / "chapter_descriptions" / (key + ".json")
+                if cache.exists():
+                    desc = json.loads(cache.read_text(encoding="utf-8"))
+                    title, summary = desc["title"], desc["summary"]
+                    if not isinstance(title, str) or not title or not isinstance(summary, str) or not summary:
+                        raise ValueError("Invalid chapter description cache")
+                    record("chapter_description_cache_hit", chapter=n+1)
+                else:
+                    title, summary = describe(text)
+                    write_json(cache, {"title": title, "summary": summary})
+            chapters.append({"idx": n+1, "title": title, "summary": summary,
+                             "start_id": seg[0]["id"] if seg else 0, "end_id": seg[-1]["id"] if seg else -1,
+                             "start": a, "end": b})
+        write_json(work / "chapters.json", {"chapters": chapters, "refine_notes": notes, "cuts": cuts})
         return
     if not starts or starts[0] != 0 or any(a >= b for a, b in zip(starts, starts[1:])) or starts[-1] >= len(S):
         raise ValueError("Invalid chapter plan")

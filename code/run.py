@@ -128,10 +128,10 @@ def identity(video, target, chapter_mode=None, output_options=None):
                    "mode": config._cfg["correction_mode"], "output": config._cfg["correction_output"],
                    "retries": [config._cfg["json_retries"], config._cfg["validation_retries"]]}
     contract = embedding_contract()
-    stages["4"] = {"upstream": digest_data(stages["3"]), "sources": sources("step4_chapters.py", "segmenter.py"),
+    stages["4"] = {"upstream": digest_data(stages["3"]), "sources": sources("step4_chapters.py", "segmenter.py", "strict_chapters.py"),
                    "embedding_contract": contract, "settings": scoped(settings, "embedding"),
                    "llm": scoped(settings, "llm"), "target": target, "chapter_mode": chapter_mode or config._cfg["chapter_mode"]}
-    stages["5"] = {"upstream": digest_data(stages["4"]), "sources": sources("step5_export.py", "subtitles.py", "titles.py")}
+    stages["5"] = {"upstream": digest_data(stages["4"]), "sources": sources("step5_export.py", "subtitles.py", "titles.py", "strict_chapters.py")}
     stages["4"]["output_options"] = output_options or {}
     stages["5"]["output_options"] = output_options or {}
     if output_options and output_options.get("timestamps_only"):
@@ -192,25 +192,38 @@ def summary(work, video, out, state):
         with wave.open(str(work / "audio.wav"), "rb") as wav:
             audio_seconds = wav.getnframes() / wav.getframerate()
         audio_duration_source = "decoded_wav_metadata"
-    active = sum(r["seconds"] for r in state["stage_runs"])
+    active = sum(r.get("seconds") or 0 for r in state["stage_runs"])
+    calls = [e for e in events if e.get("kind") == "llm_call"]
+    operations = {}
+    for operation in sorted({e.get("operation") or "unknown" for e in calls + usage}):
+        c = [e for e in calls if (e.get("operation") or "unknown") == operation]
+        u = [e for e in usage if (e.get("operation") or "unknown") == operation]
+        def total_tokens(key):
+            vals = [e[key] for e in u if type(e.get(key)) is int]
+            return sum(vals) if vals else None
+        operations[operation] = {"calls": len(c), "failed_calls": sum(x.get("status") != "ok" for x in c),
+                                 "application_seconds": sum(x["elapsed_seconds"] for x in c),
+                                 "input_tokens": total_tokens("input_tokens"), "output_tokens": total_tokens("output_tokens")}
     data = {"status": state["status"], "failed_stage": state.get("failed_stage"),
             "created_at": state.get("created"),
             "video": {"name": video.name, "bytes": video.stat().st_size, "sha256": state["identity"]["video_sha256"],
                       "duration_seconds": video_events[-1].get("duration_seconds") if video_events else None},
             "models": {k: config._cfg[k + "_model"] for k in ("asr", "llm", "embedding")},
             "stage_runs": state["stage_runs"], "active_seconds": active,
-            "successful_stage_seconds": sum(r["seconds"] for r in state["stage_runs"] if r.get("status") == "done"),
+            "successful_stage_seconds": sum(r.get("seconds") or 0 for r in state["stage_runs"] if r.get("status") == "done"),
             "active_to_audio_ratio": active / audio_seconds if audio_seconds else None,
             "cache_import": load_json(work / "cache_import.json") if (work / "cache_import.json").exists() else None,
             "chapters": {"count": len(chapters), "target": target, "within_target": in_target,
                          "duration_compliance": in_target / len(chapters) if in_target is not None and chapters else None,
                          "low_confidence_cuts": sum("低置信度" in n.get("reason", "") for n in (plan.get("notes", []) if plan else [])),
                          "warnings": plan.get("target_warnings", []) if plan else None},
-            "resumed": state.get("resumed", False), "requests": stats,
+            "resumed": state.get("resumed", False), "resume_count": state.get("resume_count", 0),
+            "interrupted_runs": sum(r.get("status") == "interrupted" for r in state["stage_runs"]), "requests": stats,
             "asr": {"audio_seconds": audio_seconds, "audio_duration_source": audio_duration_source,
                     "segments": audio[-1].get("segments") if audio else (len(load_json(work / "segments.json")) if (work / "segments.json").exists() else None),
                     "inference_attempts": len([e for e in requests if e.get("service") == "asr"]),
                     "cache_hits": events_by_kind.get("asr_cache_hit", 0),
+                    "split_cache_hits": events_by_kind.get("asr_split_cache_hit", 0),
                     "silence_skips": events_by_kind.get("asr_silence", 0),
                     "invalid_responses": events_by_kind.get("asr_invalid", 0),
                     "alignment_retries": events_by_kind.get("asr_retry", 0),
@@ -222,7 +235,7 @@ def summary(work, video, out, state):
                     "server_model_rtf": (sum(e["server_asr_rtf"] * e["duration_seconds"] for e in server_rtf_rows)
                                          / server_audio if server_audio else None),
                     "server_e2e_seconds": mean(asr, "server_reported_e2e_seconds")},
-            "llm": {"input_tokens": token_sum("input_tokens"), "output_tokens": token_sum("output_tokens"),
+            "llm": {"by_operation": operations, "input_tokens": token_sum("input_tokens"), "output_tokens": token_sum("output_tokens"),
                     "requests_by_stage": {str(n): sum(e.get("stage") == str(n) and e.get("service") == "llm" for e in requests)
                                           for n in (3, "4-describe", 5)},
                     "ttft_seconds": mean(usage, "ttft_seconds"),
@@ -238,8 +251,16 @@ def summary(work, video, out, state):
             "embedding": embeds, "event_counts": events_by_kind,
             "outputs": {"video_count": len(outputs), "video_bytes": sum(p["bytes"] for p in outputs), "videos": outputs},
             "video_events": [e for e in events if e.get("kind") in ("subtitle_export", "video_encode", "vertical")],
-            "metrics_note": "HTTP wall time includes transport. Reported server rates are averaged across available responses; null means unavailable. Raw server fields and units are in metrics.jsonl. Host model memory is not measured here."}
+            "metrics_note": "HTTP wall time includes transport. Reported server rates are averaged across available responses; null means unavailable. Raw server fields and units are in metrics.jsonl. Interrupted stages have unknown duration and are excluded from active_seconds. Host model memory is not measured here."}
     write_json(out / "task_metrics.json", data)
+
+def mark_interrupted(state):
+    """On resume, mark starts without a recorded finish as interrupted, without guessing duration."""
+    for prior in state.get("stage_runs", []):
+        if prior.get("status") == "running":
+            prior.update(status="interrupted", ended_at=None, seconds=None,
+                         reason="process ended without recording completion; duration unavailable")
+
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
@@ -303,6 +324,8 @@ def main(argv=None):
             raise ValueError("Input, configuration or stages changed (" + ",".join(changed or ["identity"]) +
                              "); use a new output directory with --reuse-from to import compatible caches")
         state["resumed"] = True
+        state["resume_count"] = state.get("resume_count", 0) + 1
+        mark_interrupted(state)
     else:
         state = {"identity": ident, "created": time.time(), "stage_runs": [], "status": "running", "resumed": False}
         work.mkdir(parents=True, exist_ok=True)
@@ -339,6 +362,10 @@ def main(argv=None):
             cmd += [str(video), str(work)] if n == 1 else ([str(video), str(work), str(out)] if n == 5 else [str(work)])
             started_at = time.time()
             start = time.monotonic()
+            stage_run = {"stage": n, "name": name, "started_at": started_at,
+                         "ended_at": None, "seconds": None, "status": "running"}
+            state["stage_runs"].append(stage_run)
+            write_json(state_path, state)
             try:
                 if n == 4:
                     if not valid_plan(work):
@@ -370,8 +397,7 @@ def main(argv=None):
                 status = "failed"
                 raise
             finally:
-                state["stage_runs"].append({"stage": n, "name": name, "started_at": started_at,
-                                            "ended_at": time.time(), "seconds": time.monotonic()-start, "status": status})
+                stage_run.update(ended_at=time.time(), seconds=time.monotonic()-start, status=status)
                 write_json(state_path, state)
             print(f"（{name} 用时 {time.monotonic()-start:.1f} 秒）", flush=True)
         state["status"] = "done" if args.stop_after == 5 else "paused"

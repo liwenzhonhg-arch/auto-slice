@@ -20,7 +20,9 @@ def main(media, work, output):
     notes = {n["refined"]: n for n in info["refine_notes"]}
     rows = []
     for c in info["chapters"]:
-        note = notes.get(c["start_id"], {}) if c["idx"] > 1 else {}
+        note = (next((n for n in info["refine_notes"] if n.get("time") == c["start"]), {})
+                if info.get("cuts") is not None and c["idx"] > 1 else
+                notes.get(c["start_id"], {}) if c["idx"] > 1 else {})
         warnings = [w["reason"] for w in plan.get("target_warnings", [])
                     if w["start"] < c["end"] and w["end"] > c["start"]]
         if note and ("低置信度" in note.get("reason", "") or note.get("timing_precision") in ("unknown", "unknown_legacy", "chunk", "chunk_estimate")):

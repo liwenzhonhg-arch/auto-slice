@@ -169,14 +169,34 @@ def parse_transcript(obj, length):
         raise ResponseError("ASR segments do not cover the transcript text")
     return {"segments": spans, "words": words, "timing_source": source}
 
-def transcribe_interval(client, wav, a, b, chunks, segment, depth=0):
+def transcribe_interval(client, wav, a, b, chunks, segment, depth=0, identity=None):
     """Retry malformed responses, then split; never represent estimates as word timing."""
+    key = digest_data({"identity": identity, "bounds": [a, b]}) if identity and depth else None
+    checkpoint = chunks / ("split-" + key + ".json") if key else None
+    if checkpoint and checkpoint.exists():
+        try:
+            saved = json.loads(checkpoint.read_text(encoding="utf-8"))
+            result = saved["result"]
+            if saved.get("key") != key or saved.get("result_hash") != digest_data(result):
+                raise ValueError("split cache identity mismatch")
+            if result.get("timing_source") not in ("word", "segment", "silence", "chunk_estimate", "split"):
+                raise ValueError("invalid split cache timing")
+            if any(_span(item, b-a)["end"] <= _span(item, b-a)["start"] for item in result["segments"] + result["words"]):
+                raise ValueError("invalid split cache spans")
+            record("asr_split_cache_hit", segment=segment, duration_seconds=b-a)
+            return result
+        except (OSError, ValueError, KeyError, TypeError, ResponseError):
+            record("cache_miss", cache="asr_split", reason="invalid split checkpoint")
+    def finish(result):
+        if checkpoint:
+            write_json(checkpoint, {"key": key, "result_hash": digest_data(result), "result": result})
+        return result
     fd, name = tempfile.mkstemp(suffix=".wav", dir=chunks)
     os.close(fd)
     try:
         if write_clip(wav, name, a, b):
             record("asr_silence", segment=segment, duration_seconds=b-a)
-            return {"segments": [], "words": [], "timing_source": "silence"}
+            return finish({"segments": [], "words": [], "timing_source": "silence"})
         obj = None
         for attempt in range(config._cfg["asr_alignment_retries"] + 1):
             start = time.monotonic()
@@ -192,7 +212,7 @@ def transcribe_interval(client, wav, a, b, chunks, segment, depth=0):
                 parsed = parse_transcript(obj, b-a)
                 if parsed["timing_source"] == "chunk":
                     raise ResponseError("ASR response has no reliable sentence alignment")
-                return parsed
+                return finish(parsed)
             except ResponseError as exc:
                 reason = str(exc)
                 record("asr_invalid", segment=segment, attempt=attempt+1, reason=reason)
@@ -201,8 +221,8 @@ def transcribe_interval(client, wav, a, b, chunks, segment, depth=0):
         if depth < config._cfg["asr_split_depth"] and b-a >= config._cfg["asr_split_min_seconds"]:
             mid = (a+b)/2
             record("asr_split", segment=segment, start=a, end=b, reason=reason)
-            left = transcribe_interval(client, wav, a, mid, chunks, segment, depth+1)
-            right = transcribe_interval(client, wav, mid, b, chunks, segment, depth+1)
+            left = transcribe_interval(client, wav, a, mid, chunks, segment, depth+1, identity)
+            right = transcribe_interval(client, wav, mid, b, chunks, segment, depth+1, identity)
             merged = {"segments": [], "words": [], "timing_source": "split"}
             for part, offset in ((left, 0), (right, mid-a)):
                 for item in part["segments"]:
@@ -210,13 +230,13 @@ def transcribe_interval(client, wav, a, b, chunks, segment, depth=0):
                                                    timing_source=item.get("timing_source", part["timing_source"])))
                 for word in part["words"]:
                     merged["words"].append(dict(word, start=word["start"]+offset, end=word["end"]+offset))
-            return merged
+            return finish(merged)
         text = obj.get("text") if isinstance(obj, dict) else None
         if not config._cfg["asr_allow_chunk_fallback"] or not isinstance(text, str) or not text.strip():
             raise ResponseError(reason)
         record("asr_fallback", segment=segment, reason=reason, timing_source="chunk_estimate")
-        return {"segments": [{"start": 0.0, "end": b-a, "text": text}], "words": [],
-                "timing_source": "chunk_estimate"}
+        return finish({"segments": [{"start": 0.0, "end": b-a, "text": text}], "words": [],
+                       "timing_source": "chunk_estimate"})
     finally:
         Path(name).unlink(missing_ok=True)
 
@@ -271,7 +291,7 @@ def main(video=None, work=None):
             parsed = cached["result"]
             record("asr_cache_hit", segment=i)
         else:
-            parsed = transcribe_interval(client, wav, a, b, chunks, i)
+            parsed = transcribe_interval(client, wav, a, b, chunks, i, identity=identity)
             write_json(p, {"identity": identity, "bounds": [a, b], "result": parsed})
         aligned = sentence_words(parsed["segments"], parsed.get("words", []))
         for item, words in zip(parsed["segments"], aligned):

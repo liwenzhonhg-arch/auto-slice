@@ -1,6 +1,7 @@
 """Keep the business chat interface while using FlashRT chat completions."""
 import json
 import re
+import time
 
 import config
 from flashrt_client import FlashRTClient, ResponseError, JSONResponseError, BusinessResponseError
@@ -59,7 +60,13 @@ def chat(prompt, system="", json_mode=True, num_ctx=None, timeout=None, validate
     json_failures = validation_failures = 0
     while True:
         try:
-            content = client.chat(messages, json_mode)
+            started = time.monotonic()
+            call_status = "failed"
+            try:
+                content = client.chat(messages, json_mode, operation=operation)
+                call_status = "ok"
+            finally:
+                record("llm_call", operation=operation, status=call_status, elapsed_seconds=time.monotonic()-started)
             if not json_mode:
                 return content
             result = parse_json(content)

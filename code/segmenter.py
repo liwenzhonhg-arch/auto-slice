@@ -47,6 +47,10 @@ def embed(texts, cache=None):
                 imported = json.loads(manifest.read_text(encoding="utf-8")).get("legacy_embedding_sha256")
                 legacy = (imported == digest_file(cache) and
                           d.get("identity") == digest_data({"version": 2, "texts": texts, "settings": settings}))
+            old_contract = "49c008c423d240b22508ee3b3885a43d750ab8b8c8f865559109b7b417dca371"
+            if isinstance(d, dict) and isinstance(imported if manifest.is_file() else None, str):
+                old_identity = digest_data({"version": 3, "texts": texts, "settings": settings, "contract": old_contract})
+                legacy = legacy or (imported == digest_file(cache) and d.get("identity") == old_identity)
             if isinstance(d, dict) and (d.get("identity") == identity or legacy):
                 dim = validate_vectors(d.get("emb"), len(texts))
                 if legacy:
@@ -59,18 +63,37 @@ def embed(texts, cache=None):
             print("向量缓存无效，将重新计算。", flush=True)
     out = []
     batch_size = int(config._cfg["embedding_batch_size"]) if config._cfg["embedding_batch_supported"] else 1
-    client, dim, requests = FlashRTClient(), None, 0
+    client, dim, requests, hits = FlashRTClient(), None, 0, 0
+    batch_dir = Path(cache).parent / "embedding_batches" if cache else None
     for i in range(0, len(texts), batch_size):
         batch = texts[i:i + batch_size]
-        vectors = client.embeddings(batch, single=not config._cfg["embedding_batch_supported"])
+        key = digest_data({"identity": identity, "start": i, "texts": batch})
+        partial = batch_dir / (key + ".json") if batch_dir else None
+        vectors = None
+        if partial and partial.exists():
+            try:
+                stored = json.loads(partial.read_text(encoding="utf-8"))
+                if stored.get("key") == key:
+                    validate_vectors(stored.get("vectors"), len(batch), dim)
+                    vectors = stored["vectors"]
+                    hits += 1
+                    record("embedding_batch_cache_hit", start=i, texts=len(batch))
+            except (ValueError, TypeError, AttributeError, ResponseError):
+                record("cache_miss", cache="embedding_batch", reason="invalid checkpoint")
+        if vectors is None:
+            vectors = client.embeddings(batch, single=not config._cfg["embedding_batch_supported"])
+            validate_vectors(vectors, len(batch), dim)
+            if partial:
+                write_json(partial, {"key": key, "vectors": vectors})
+            requests += 1
         dim = validate_vectors(vectors, len(batch), dim)
         out.extend(vectors)
-        requests += 1
     if cache:
         write_json(cache, {"identity": identity, "emb": out})
     elapsed = time.monotonic() - t0
     record("embedding", texts=len(texts), requests=requests, batch_size=batch_size, cache_hit=False,
-           dimension=dim, elapsed_seconds=elapsed, texts_per_second=len(texts)/elapsed if elapsed else None)
+           dimension=dim, elapsed_seconds=elapsed, texts_per_second=len(texts)/elapsed if elapsed else None,
+           cached_batches=hits, total_batches=(len(texts)+batch_size-1)//batch_size)
     return out
 
 

@@ -228,7 +228,7 @@ class FlashRTClient:
                 raise ResponseError("ASR response model does not match the configured ID")
         return obj
 
-    def chat(self, messages, json_mode):
+    def chat(self, messages, json_mode, operation=None):
         body = {"model": self.cfg["llm_model"], "messages": messages, "stream": False,
                 "max_tokens": self.cfg["llm_max_tokens"]}
         if self.cfg["llm_temperature"] is not None:
@@ -246,7 +246,7 @@ class FlashRTClient:
         if not isinstance(content, str) or not content.strip():
             raise BusinessResponseError("Chat response has no text content")
         usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
-        record("llm_usage", input_tokens=usage.get("prompt_tokens"), output_tokens=usage.get("completion_tokens"),
+        record("llm_usage", operation=operation, input_tokens=usage.get("prompt_tokens"), output_tokens=usage.get("completion_tokens"),
                **performance(obj), finish_reason=choices[0].get("finish_reason"))
         if choices[0].get("finish_reason") == "length":
             raise BusinessResponseError("Chat output reached the token limit")
