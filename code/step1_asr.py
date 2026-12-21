@@ -204,7 +204,8 @@ def transcribe_interval(client, wav, a, b, chunks, segment, depth=0, identity=No
             elapsed = time.monotonic() - start
             perf = performance(obj)
             server_asr = perf["server_asr_seconds"]
-            record("asr_chunk", duration_seconds=b-a, elapsed_seconds=elapsed,
+            record("asr_chunk", segment=segment, depth=depth, source_start=a, source_end=b,
+                   duration_seconds=b-a, elapsed_seconds=elapsed,
                    application_rtf=elapsed/(b-a), server_asr_seconds=server_asr,
                    server_asr_rtf=perf["server_asr_rtf"],
                    server_reported_e2e_seconds=perf["server_e2e_seconds"], performance_raw=perf["raw"])
@@ -269,11 +270,14 @@ def main(video=None, work=None):
         video_seconds = None
     record("video_input", duration_seconds=video_seconds, bytes=video.stat().st_size)
     segs_path = work / "segments.json"
-    if segs_path.exists():
+    segment_started = time.monotonic()
+    cached_segments = segs_path.exists()
+    if cached_segments:
         segs = json.loads(segs_path.read_text(encoding="utf-8"))
     else:
         segs = build_segments(silences(wav), total)
         write_json(segs_path, segs)
+    record("asr_segment_detection", cached=cached_segments, elapsed_seconds=time.monotonic()-segment_started)
     if not segs and total > 0:
         segs = [(0.0, total)] if total <= MAX_SEG else [(a, min(a + MAX_SEG, total)) for a in range(0, math.ceil(total), int(MAX_SEG))]
         write_json(segs_path, segs)

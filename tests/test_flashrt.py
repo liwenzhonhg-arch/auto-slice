@@ -2,6 +2,7 @@
 import json
 import os
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -169,6 +170,39 @@ class FlashRTTests(unittest.TestCase):
         self.assertEqual((out / "subtitles.srt").read_text(encoding="utf-8"), "")
         self.run_cli(audio, out, env)
 
+    @unittest.skipUnless(os.name != "nt" and shutil.which("ffmpeg") and shutil.which("ffprobe"), "Linux/FFmpeg required")
+    def test_sigkill_stage_resume_records_unknown_duration(self):
+        folder, video, _, env = self.fixture("kill_resume")
+        out = folder / "out"
+        self.server.mode = "slow"
+        proc = subprocess.Popen([sys.executable, str(ROOT / "code" / "run.py"), str(video), str(out), "--stop-after", "1"],
+                                env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            deadline = time.monotonic() + 60
+            while not any(c == ("POST", "asr", "/v1/audio/transcriptions") for c in self.server.calls):
+                if proc.poll() is not None or time.monotonic() > deadline:
+                    self.fail("Job did not reach ASR before interruption")
+                time.sleep(0.1)
+            os.killpg(proc.pid, signal.SIGKILL)
+            proc.wait(timeout=15)
+        finally:
+            if proc.poll() is None:
+                os.killpg(proc.pid, signal.SIGKILL)
+                proc.wait(timeout=15)
+            self.server.mode = ""
+        self.run_cli(video, out, env, "--stop-after", "1")
+        work = out / "_中间文件"
+        state = json.loads((work / "job_state.json").read_text(encoding="utf-8"))
+        interrupted = [row for row in state["stage_runs"] if row["status"] == "interrupted"]
+        self.assertEqual(len(interrupted), 1)
+        self.assertIsNone(interrupted[0]["seconds"])
+        self.assertTrue((work / "stage_1.json").is_file())
+        metrics = json.loads((out / "task_metrics.json").read_text(encoding="utf-8"))
+        self.assertEqual(metrics["interrupted_runs"], 1)
+        self.assertEqual(metrics["resume_count"], 1)
+        self.assertEqual(metrics["status"], "paused")
+        self.assertGreater(metrics["asr"]["new_audio_seconds"], 0)
+
     @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
     def test_audio_timestamp_pipeline_and_resume(self):
         folder, video, _, env = self.fixture("audio_pipeline")
@@ -203,6 +237,16 @@ class FlashRTTests(unittest.TestCase):
         sentences = [json.loads(x) for x in (work / "sentences.jsonl").read_text(encoding="utf-8").splitlines()]
         self.assertEqual(len(sentences), 2)
         self.assertLess(sentences[0]["end"], sentences[1]["start"])
+        self.server.offline = {"asr", "llm", "embedding"}
+        before = len(self.server.calls)
+        imported_out = folder / "import-only"
+        self.run_cli(video, imported_out, env, "--reuse-from", str(out), "--import-only")
+        self.assertEqual(len(self.server.calls), before)
+        imported_work = imported_out / "_中间文件"
+        report = json.loads((imported_work / "cache_import.json").read_text(encoding="utf-8"))
+        self.assertIn("复用", report["results"]["asr"])
+        self.assertEqual(json.loads((imported_work / "job_state.json").read_text(encoding="utf-8"))["status"], "paused")
+        self.run_cli(video, imported_out, env, "--from-stage", "2", "--stop-after", "2")
         self.server.offline = {"asr", "embedding"}
         self.run_cli(video, out, env, "--from-stage", "2", "--stop-after", "3")
         self.server.offline = {"asr", "llm"}

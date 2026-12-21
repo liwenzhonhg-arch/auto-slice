@@ -17,6 +17,8 @@ V2_ASR_SOURCES = {"step1_asr.py": "eee305759ceaf2859e2d924f0cad6431c11fdc60ae2f5
                   "state.py": "a4823ce4681d38e10f38624a841c3867e9f9a3d1c19844dfcde5de5773405ad2"}
 V3_PREVIOUS_ASR_SOURCES = {"step1_asr.py": "380cf7e958e9980166eaf790aa89c871e100454bae289f290dc5947d9af123de",
                            "state.py": V2_ASR_SOURCES["state.py"]}
+V3_E16_ASR_SOURCES = {"step1_asr.py": "9e4394eb86cb8f44f7d0021cd3b1bec946e3e004d34c35e5060c8ad3fe92964d",
+                      "state.py": V2_ASR_SOURCES["state.py"]}
 V3_ASR_OPTIONS = {"asr_alignment_retries", "asr_allow_chunk_fallback", "asr_split_depth", "asr_split_min_seconds"}
 LEGACY = {
     "step1_asr.py": "2a76bc20dfa80bdb3ed0015e4f9a16863446fb5bfa19adc03a612fee224f4d87",
@@ -107,7 +109,7 @@ def import_caches(source_out, work, identity):
         settings = old.get("inference", {})
         old_stage = old.get("stages", {}).get("1", {})
         new_stage = identity["stages"]["1"]
-        v2_import = (old_stage.get("sources") in (V2_ASR_SOURCES, V3_PREVIOUS_ASR_SOURCES)
+        v2_import = (old_stage.get("sources") in (V2_ASR_SOURCES, V3_PREVIOUS_ASR_SOURCES, V3_E16_ASR_SOURCES)
                      and old_stage.get("client") == new_stage.get("client")
                      and old_stage.get("words") == new_stage.get("words")
                      and old_stage.get("settings") == scoped(settings, "asr"))

@@ -58,6 +58,32 @@ class V3Tests(unittest.TestCase):
             self.assertTrue(all(a["end"] == b["start"] for a, b in zip(chapters, chapters[1:])))
             self.assertTrue(all(120 <= c["end"]-c["start"] <= 210 for c in chapters))
 
+    def test_asr_metrics_do_not_double_count_retry_and_split_audio(self):
+        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+            root = Path(temp)
+            work = root / "work"
+            work.mkdir()
+            media = root / "input.bin"
+            media.write_bytes(b"fixture")
+            events = [{"kind": "asr_chunk", "duration_seconds": b-a, "source_start": a, "source_end": b,
+                       "elapsed_seconds": elapsed} for a, b, elapsed in [(0, 10, 1), (0, 10, 2), (0, 5, 1)]]
+            path = work / "metrics.jsonl"
+            path.write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
+            state = {"status": "paused", "identity": {"video_sha256": "x"}, "stage_runs": []}
+            run.summary(work, media, root, state)
+            asr = json.loads((root / "task_metrics.json").read_text(encoding="utf-8"))["asr"]
+            self.assertEqual(asr["new_audio_seconds"], 10)
+            self.assertEqual(asr["attempted_audio_seconds"], 25)
+            self.assertEqual(asr["application_rtf"], 0.4)
+            self.assertEqual(asr["attempt_weighted_rtf"], 0.16)
+            events.append({"kind": "asr_chunk", "duration_seconds": 5, "elapsed_seconds": 1})
+            path.write_text("\n".join(json.dumps(e) for e in events), encoding="utf-8")
+            run.summary(work, media, root, state)
+            asr = json.loads((root / "task_metrics.json").read_text(encoding="utf-8"))["asr"]
+            self.assertIsNone(asr["new_audio_seconds"])
+            self.assertIsNone(asr["application_rtf"])
+            self.assertEqual(asr["attempted_audio_seconds"], 30)
+
     def test_metrics_by_operation_and_unknown_interruption(self):
         with tempfile.TemporaryDirectory(dir=ROOT) as temp:
             root = Path(temp)
@@ -75,6 +101,9 @@ class V3Tests(unittest.TestCase):
             self.assertEqual(metrics["interrupted_runs"], 1)
             self.assertEqual(metrics["llm"]["by_operation"]["correction"]["input_tokens"], 10)
             self.assertIsNone(metrics["asr"]["server_model_rtf"])
+            self.assertIsNone(metrics["asr"]["application_seconds"])
+            self.assertIsNone(metrics["asr"]["audio_extract_seconds"])
+            self.assertIsNone(metrics["asr"]["segment_detection_seconds"])
 
     def test_interrupted_stage_does_not_invent_duration(self):
         state = {"stage_runs": [{"stage": 3, "status": "running", "started_at": 1, "seconds": None},
@@ -214,6 +243,10 @@ class V3Tests(unittest.TestCase):
             self.assertIn("复用", previous_result["asr"])
             with patch.object(segmenter, "FlashRTClient", side_effect=AssertionError("must reuse vectors")):
                 self.assertEqual(segmenter.embed(["文本"], previous_dest / "embeddings.json"), [[1.0, 2.0]])
+            previous["stages"]["1"]["sources"] = cache_migration.V3_E16_ASR_SOURCES
+            write_json(source / "job_state.json", {"identity": previous})
+            latest_dest = root / "latest" / "_中间文件"
+            self.assertIn("复用", cache_migration.import_caches(root / "old", latest_dest, ident)["asr"])
             (source / "sentences.jsonl").write_text("tampered", encoding="utf-8")
             self.assertIn("哈希", cache_migration.import_caches(root / "old", root / "other", ident)["asr"])
 

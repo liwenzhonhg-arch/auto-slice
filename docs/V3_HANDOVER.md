@@ -87,3 +87,14 @@ Embedding 已完成批次存放在 `_中间文件/embedding_batches`，ASR 拆�
 ## 本轮验证
 
 Windows：本轮完整回归 30 项通过；随后针对缓存迁移和切点标记的小幅改动，重新运行 Windows 15 项 V3 测试、9 项维护测试和 8 项 FlashRT 模拟服务及 FFmpeg 流程测试，均通过。WSL Ubuntu 系统 Python 的 15 项 V3 测试通过。完整 Linux 流程依然因该环境缺少项目依赖与 FFmpeg 未验证。所有推理响应均来自模拟服务；无 K3 实机性能、纠错质量或 95% 时长目标的验证结果。
+
+K3 短样本的逐阶段命令、缓存只读校验、V2/V3 对照和停止条件见 [K3 短样本验收操作单](K3_SHORT_ACCEPTANCE.md)。
+
+## Linux 与 K3 实机验收准备
+
+WSL Ubuntu-24.04 x86_64 已安装系统 FFmpeg/ffprobe 6.1.1；隔离环境位于 `F:/claude_project/venvs/auto-slice-v3-linux-acceptance`，Python 3.12.3，实际安装版本记录在该目录的 `requirements-frozen.txt`。Pip 缓存位于 `F:/claude_project/caches/pip-linux`。Linux 全量 34 项通过，随后新增真实 FFmpeg 静音检测与严格分章导出专项 1 项通过；包括真实 SIGKILL 后恢复。之后仅调整缺失指标的 null 行为，并重跑 Linux 和 Windows 各 16 项 V3 单元测试通过。Windows 另运行 FlashRT 流程 9 项（1 项 Linux 专属跳过）、维护测试 9 项及真实 FFmpeg 专项 1 项，均通过。所有推理使用 mock；这不是 riscv64 K3 性能或质量验证。
+
+新增 `--import-only --reuse-from OLD_OUT`，仅检查并导入缓存后暂停，不检查或调用模型；后续以相同输入和配置恢复时不要再次指定 `--reuse-from`。ASR 指标现在区分有边界事件的唯一覆盖时长 `new_audio_seconds` 和包含重复处理的 `attempted_audio_seconds`；旧事件缺少边界时唯一覆盖和应用 RTF 为 null。运行不完整时，缺失的应用耗时也为 null。
+
+完整的现场参数、严格模式、真实中断、V2/V3 纠错对照、指标口径和停止条件见 [K3 短样本验收操作单](K3_SHORT_ACCEPTANCE.md)。文档里的 5 个 Bash 命令块通过 `bash -n` 语法检查，未在 K3 执行；路径和服务状态须现场核实。
+最后的指标 null 调整后，Linux 的真实 SIGKILL 恢复测试和 Windows 的阶段恢复／只导入缓存流程测试也分别复跑通过。

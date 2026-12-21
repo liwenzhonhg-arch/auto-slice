@@ -1,6 +1,7 @@
 """Run the five business stages with content-verified checkpoints."""
 import argparse
 import json
+import math
 import os
 import subprocess
 import sys
@@ -139,6 +140,28 @@ def identity(video, target, chapter_mode=None, output_options=None):
     return {"format": 2, "video_sha256": digest_file(video), "target": target, "inference": settings,
             "stages": stages, "embedding_contract": contract}
 
+def unique_asr_seconds(events):
+    """Union observed request intervals; old or mixed schemas have unknown coverage."""
+    if not events:
+        return None
+    spans = []
+    for event in events:
+        a, b = event.get("source_start"), event.get("source_end")
+        if (type(a) not in (int, float) or type(b) not in (int, float)
+                or not math.isfinite(a) or not math.isfinite(b) or not 0 <= a < b):
+            return None
+        spans.append((a, b))
+    spans.sort()
+    total, left, right = 0.0, *spans[0]
+    for a, b in spans[1:]:
+        if a <= right:
+            right = max(right, b)
+        else:
+            total += right-left
+            left, right = a, b
+    return total + right-left
+
+
 def summary(work, video, out, state):
     events_path = work / "metrics.jsonl"
     events = []
@@ -160,7 +183,9 @@ def summary(work, video, out, state):
     audio = [e for e in events if e.get("kind") == "asr_audio"]
     video_events = [e for e in events if e.get("kind") == "video_input"]
     extracts = [e for e in events if e.get("kind") == "audio_extract"]
+    detections = [e for e in events if e.get("kind") == "asr_segment_detection"]
     duration = sum(e["duration_seconds"] for e in asr)
+    unique_duration = unique_asr_seconds(asr)
     wall = sum(e["elapsed_seconds"] for e in asr)
     usage = [e for e in events if e.get("kind") == "llm_usage"]
     def token_sum(key):
@@ -229,9 +254,14 @@ def summary(work, video, out, state):
                     "alignment_retries": events_by_kind.get("asr_retry", 0),
                     "splits": events_by_kind.get("asr_split", 0),
                     "timestamp_fallbacks": events_by_kind.get("asr_fallback", 0),
-                    "audio_extract_seconds": sum(e["elapsed_seconds"] for e in extracts if not e.get("cached")),
-                    "new_audio_seconds": duration, "application_seconds": wall,
-                    "application_rtf": wall / duration if duration else None,
+                    "audio_extract_seconds": (sum(e["elapsed_seconds"] for e in extracts if not e.get("cached"))
+                                              if extracts else None),
+                    "segment_detection_seconds": (sum(e["elapsed_seconds"] for e in detections if not e.get("cached"))
+                                                  if detections else None),
+                    "new_audio_seconds": unique_duration, "attempted_audio_seconds": duration if asr else None,
+                    "application_seconds": wall if asr else None,
+                    "application_rtf": wall / unique_duration if unique_duration else None,
+                    "attempt_weighted_rtf": wall / duration if duration else None,
                     "server_model_rtf": (sum(e["server_asr_rtf"] * e["duration_seconds"] for e in server_rtf_rows)
                                          / server_audio if server_audio else None),
                     "server_e2e_seconds": mean(asr, "server_reported_e2e_seconds")},
@@ -251,7 +281,7 @@ def summary(work, video, out, state):
             "embedding": embeds, "event_counts": events_by_kind,
             "outputs": {"video_count": len(outputs), "video_bytes": sum(p["bytes"] for p in outputs), "videos": outputs},
             "video_events": [e for e in events if e.get("kind") in ("subtitle_export", "video_encode", "vertical")],
-            "metrics_note": "HTTP wall time includes transport. Reported server rates are averaged across available responses; null means unavailable. Raw server fields and units are in metrics.jsonl. Interrupted stages have unknown duration and are excluded from active_seconds. Host model memory is not measured here."}
+            "metrics_note": "ASR application RTF uses unique source coverage and includes repeated successful attempts; attempted audio includes repeats. Older events without source bounds have null coverage and RTF. HTTP wall time includes transport. Reported server rates are averaged across available responses; null means unavailable. Raw server fields and units are in metrics.jsonl. Interrupted stages have unknown duration and are excluded from active_seconds. Host model memory is not measured here."}
     write_json(out / "task_metrics.json", data)
 
 def mark_interrupted(state):
@@ -278,7 +308,10 @@ def main(argv=None):
     parser.add_argument("--chapter-mode", choices=("balanced", "strict", "semantic"), help="Chapter planning mode")
     parser.add_argument("--semantic-only", action="store_true", help="Disable duration targets")
     parser.add_argument("--reuse-from", type=Path, help="Import verified ASR and embedding caches from an older output directory")
+    parser.add_argument("--import-only", action="store_true", help="Import and inspect caches without contacting models or running stages")
     args = parser.parse_args(argv)
+    if args.import_only and not args.reuse_from:
+        parser.error("--import-only requires --reuse-from")
     if args.from_stage > args.stop_after:
         parser.error("--from-stage must not exceed --stop-after")
     if args.chapter_phase != "all" and (args.from_stage != 4 or args.stop_after != 4):
@@ -336,6 +369,12 @@ def main(argv=None):
             import_caches(args.reuse_from, work, ident)
         write_json(state_path, state)
     write_json(work / "options.json", {"target": target, "chapter_mode": chapter_mode, **output_options})
+    if args.import_only:
+        state["status"] = "paused"
+        write_json(state_path, state)
+        summary(work, video, out, state)
+        print("缓存检查完成，请查看 ->", work / "cache_import.json", flush=True)
+        return
     for n in range(1, args.from_stage):
         if not valid_stage(work, n, video, out):
             raise ValueError(f"Stage {n} is incomplete; resume from that stage")
