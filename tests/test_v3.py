@@ -33,7 +33,7 @@ class V3Tests(unittest.TestCase):
                 correction.validate_fixed({"fixed": fixed}, batch, True)
 
     def test_off_does_not_call_model_and_preserves_timing(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp, patch.dict(config._cfg, {"correction_mode": "off"}), \
+        with tempfile.TemporaryDirectory() as temp, patch.dict(config._cfg, {"correction_mode": "off"}), \
              patch.object(correction, "chat", side_effect=AssertionError("must not call model")):
             work = Path(temp)
             original = {"id": 1, "start": 1.25, "end": 3.5, "text": "测试"}
@@ -44,7 +44,7 @@ class V3Tests(unittest.TestCase):
             self.assertTrue((work / "glossary.json").exists())
 
     def test_no_speech_strict_plan_covers_silence(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+        with tempfile.TemporaryDirectory() as temp:
             work = Path(temp)
             (work / "body_fixed.jsonl").write_text("", encoding="utf-8")
             write_json(work / "options.json", {"target": [120, 210], "chapter_mode": "strict"})
@@ -59,7 +59,7 @@ class V3Tests(unittest.TestCase):
             self.assertTrue(all(120 <= c["end"]-c["start"] <= 210 for c in chapters))
 
     def test_asr_metrics_do_not_double_count_retry_and_split_audio(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+        with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             work = root / "work"
             work.mkdir()
@@ -85,7 +85,7 @@ class V3Tests(unittest.TestCase):
             self.assertEqual(asr["attempted_audio_seconds"], 30)
 
     def test_metrics_by_operation_and_unknown_interruption(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+        with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             work = root / "work"
             work.mkdir()
@@ -116,7 +116,7 @@ class V3Tests(unittest.TestCase):
     def test_word_cut_plan_export_preserves_text(self):
         words = [{"text": "字", "start": float(i), "end": i + 0.8} for i in range(400)]
         sentence = {"id": 0, "start": 0, "end": 399.8, "text": "字" * 400, "words": words, "timing_source": "word"}
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+        with tempfile.TemporaryDirectory() as temp:
             work = Path(temp) / "work"
             work.mkdir()
             out = Path(temp) / "out"
@@ -149,7 +149,7 @@ class V3Tests(unittest.TestCase):
                 if self.fail and self.calls == 2:
                     raise RuntimeError("simulated interruption")
                 return [[float(len(t)), 1.0] for t in batch]
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp, \
+        with tempfile.TemporaryDirectory() as temp, \
              patch.dict(config._cfg, {"embedding_batch_size": 2, "embedding_batch_supported": True}), \
              patch.object(segmenter, "FlashRTClient", return_value=Client()) as factory:
             cache = Path(temp) / "embeddings.json"
@@ -197,7 +197,7 @@ class V3Tests(unittest.TestCase):
         self.assertEqual(segmenter.choose(short, {}, vectors[:2], 1800, None, mode="semantic"), [])
 
     def test_v2_cache_verified_and_legacy_timing_unknown(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+        with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             media = root / "input.bin"
             media.write_bytes(b"v2 fixture")
@@ -258,7 +258,7 @@ class V3Tests(unittest.TestCase):
             def transcribe(self, path):
                 self.calls += 1
                 return invalid if self.calls == 1 else valid
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp, \
+        with tempfile.TemporaryDirectory() as temp, \
              patch.dict(config._cfg, {"asr_alignment_retries": 0, "asr_split_depth": 1,
                                       "asr_split_min_seconds": 8, "asr_allow_chunk_fallback": False}), \
              patch.object(step1_asr, "write_clip", return_value=False):
@@ -278,7 +278,7 @@ class V3Tests(unittest.TestCase):
                 if self.fail and self.calls == 3:
                     raise RuntimeError("interrupted")
                 return invalid if self.calls == 1 else valid
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp, \
+        with tempfile.TemporaryDirectory() as temp, \
              patch.dict(config._cfg, {"asr_alignment_retries": 0, "asr_split_depth": 1,
                                       "asr_split_min_seconds": 8, "asr_allow_chunk_fallback": False}), \
              patch.object(step1_asr, "write_clip", return_value=False):
@@ -293,7 +293,7 @@ class V3Tests(unittest.TestCase):
     def test_asr_fallback_requires_opt_in_and_has_no_words(self):
         class Client:
             def transcribe(self, path): return {"text": "啊。", "segments": [{"start": 0, "end": 0, "text": "啊。"}]}
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp, \
+        with tempfile.TemporaryDirectory() as temp, \
              patch.dict(config._cfg, {"asr_alignment_retries": 0, "asr_split_depth": 0,
                                       "asr_allow_chunk_fallback": False}), \
              patch.object(step1_asr, "write_clip", return_value=False):

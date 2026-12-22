@@ -141,6 +141,7 @@ class GuiIntegration(gui.GuiFixture):
         env = dict(self.web_env, AUTOSLICE_GUI_ENV=str(self.root / "missing.env"),
                    AUTOSLICE_GUI_STATE=str(self.root / "launcher"),
                    AUTOSLICE_MANAGER_CONFIG=str(self.cfg), AUTOSLICE_CONTAINER="",
+                   AUTOSLICE_IN_CONTAINER="0",
                    AUTOSLICE_PYTHON=sys.executable, AUTOSLICE_HOST_PYTHON=sys.executable)
         def script(name):
             return subprocess.run(["bash", str(gui.ROOT / "bin" / name)], env=env,
@@ -153,3 +154,38 @@ class GuiIntegration(gui.GuiFixture):
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         finally:
             script("stop_gui_linux.sh")
+
+    def test_container_launcher_connects_to_external_manager(self):
+        self.stop_web()
+        manager_pid = self.proc.pid
+        env = dict(self.web_env, AUTOSLICE_GUI_ENV=str(self.root / "missing.env"),
+                   AUTOSLICE_GUI_STATE=str(self.root / "container-launcher"),
+                   AUTOSLICE_IN_CONTAINER="1", AUTOSLICE_PYTHON=sys.executable)
+
+        def script(name):
+            return subprocess.run(["bash", str(gui.ROOT / "bin" / name)], env=env,
+                                  capture_output=True, text=True, timeout=90)
+
+        try:
+            result = script("start_gui_linux.sh")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(self.call("/healthz")[0], 200)
+            self.assertFalse((self.root / "container-launcher/manager.pid").exists())
+            self.assertEqual(self.proc.pid, manager_pid)
+            self.assertIsNone(self.proc.poll())
+            result = script("stop_gui_linux.sh")
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIsNone(self.proc.poll())
+            self.assertTrue(self.client.request("/v1/status"))
+        finally:
+            script("stop_gui_linux.sh")
+
+    def test_web_reports_unreachable_external_manager(self):
+        env = dict(self.web_env, AUTOSLICE_IN_CONTAINER="1", AUTOSLICE_PYTHON=sys.executable,
+                   AUTOSLICE_GUI_ENV=str(self.root / "missing.env"),
+                   AUTOSLICE_MANAGER_URL=f"http://127.0.0.1:{fixture.free_port()}")
+        result = subprocess.run(["bash", str(gui.ROOT / "bin/start_gui_web.sh")], env=env,
+                                capture_output=True, text=True, timeout=15)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("configured host Model Manager", result.stderr)
+        self.assertIsNone(self.proc.poll())

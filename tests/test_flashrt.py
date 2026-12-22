@@ -34,7 +34,7 @@ class FlashRTTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.server = start()
-        cls.temp = tempfile.TemporaryDirectory(prefix=".test-", dir=ROOT)
+        cls.temp = tempfile.TemporaryDirectory(prefix="autoslice-test-")
         cls.tmp = Path(cls.temp.name)
         base = f"http://127.0.0.1:{cls.server.server_port}"
         cls.cfg = dict(config._cfg)

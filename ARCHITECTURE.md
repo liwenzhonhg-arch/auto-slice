@@ -12,6 +12,8 @@ GUI 上传接口以请求流写入独立的 `data/gui-uploads/` 目录。已有�
 
 Linux 启停脚本通过进程 PID、启动时钟、系统启动标识和命令行核对自身启动的进程。容器模式由宿主机 Docker CLI 执行容器内脚本，无需挂载 Docker Socket。部署方式见 [Linux 工作台指南](docs/LINUX_GUI.md)。
 
+容器 root 启动时由 `scripts/container_runtime.py` 准备专用目录并切换 UID、GID，清除附加组。Demo 使用独立模拟管理器和临时素材。Production 只检查并连接配置的外部管理器，容器停止 Web 时不会停止管理器。两种模式复用现有 GUI 和调度流程。
+
 ### 接口与文件
 
 | 文件 | 用途 |

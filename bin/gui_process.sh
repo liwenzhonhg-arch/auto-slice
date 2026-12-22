@@ -1,12 +1,30 @@
 #!/usr/bin/env bash
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
+source "$ROOT/bin/gui_environment.sh"
 ACTION="${1:-}"
 KIND="${2:-}"
 case "$ACTION:$KIND" in
   start:web|stop:web|status:web|start:manager|stop:manager|status:manager) ;;
   *) echo "Usage: gui_process.sh {start|stop|status} {web|manager}" >&2; exit 2 ;;
 esac
+if gui_is_container; then
+  if [[ "$KIND" == manager ]]; then
+    echo "Run the real Model Manager on the host as an ordinary user" >&2
+    exit 1
+  fi
+  if [[ "$ACTION" != start && "$(id -u)" == 0 && ! -d "${AUTOSLICE_CONTAINER_STATE:-/var/lib/auto-slice-v4}" ]]; then
+    echo "web stopped"
+    [[ "$ACTION" != stop ]] || exit 0
+    exit 1
+  fi
+  AUTOSLICE_PYTHON="$(gui_python "$ROOT")"
+  export AUTOSLICE_PYTHON
+  existing=1
+  [[ "$ACTION" != start ]] || existing=0
+  gui_drop_root "$ROOT" production "$existing" "$0" "$@"
+fi
+command -v flock >/dev/null || { echo "flock is required (Debian package: util-linux)" >&2; exit 1; }
 STATE="${AUTOSLICE_GUI_STATE:-${XDG_STATE_HOME:-$HOME/.local/state}/auto-slice-v4/gui}"
 umask 077
 mkdir -p -- "$STATE"
@@ -17,7 +35,7 @@ BOOT="$(cat /proc/sys/kernel/random/boot_id)"
 if [[ "$KIND" == web ]]; then
   EXPECTED="$ROOT/code/service_v4.py"
   COMMAND="$ROOT/bin/start_gui_web.sh"
-  HEALTH_PYTHON="${AUTOSLICE_PYTHON:-python3}"
+  HEALTH_PYTHON="$(gui_python "$ROOT")"
 else
   EXPECTED="$ROOT/host/model_manager.py"
   COMMAND="$ROOT/bin/start_gui_manager.sh"

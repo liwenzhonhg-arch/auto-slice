@@ -1,5 +1,15 @@
 # Auto-Slice V4.2 测试报告
 
+## 容器 root 兼容修复
+
+在 WSL x86_64 中使用官方 Debian 13 Slim 镜像的根文件系统，通过独立 PID 和挂载命名空间及 chroot 验证。Python 为 3.13.5，FFmpeg 为 7.1.6。源码副本设为只读，测试数据写入专用目录。Docker 守护进程未运行，本轮未通过 Docker 执行。
+
+以 root 执行 `bash bin/test_v4.sh`，脚本创建并使用 `autoslice` 普通用户。全量发现 71 项，68 项通过，3 项 root 专项在降权后的回归中跳过，用时 175.928 秒。原有 64 项均通过。
+
+以 root 单独运行 `python -B -m unittest discover -s tests -p test_container_runtime.py -v`，5 项通过。覆盖用户创建与复用、UID 和附加组、私有配置权限、虚拟环境复用、Demo 及直接测试入口、进程组 Ctrl+C、生产 Web 连接外部管理器及停止行为。普通用户回归也覆盖外部管理器连接和不可达提示。
+
+模型均为模拟进程或模拟 HTTP 管理器。K3 riscv64、实际 Docker 网络、FlashRT 推理及真实硬件验收仍未验证。
+
 ## V4.2 验证范围
 
 本轮基于 V4.1 提交 `8d2e959ede6ab9632839fce6d4e72b9195d151f2`，在独立分支开发 Linux 工作台。测试环境为 WSL Ubuntu 24.04 x86_64、Python 3.12 和真实 FFmpeg。模型使用独立模拟进程，资源锁用于检查模型是否重叠运行。

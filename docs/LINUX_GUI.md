@@ -6,43 +6,111 @@
 
 先按 [README](../README.md) 配置宿主机管理器、模型权重及令牌。Web 服务的 `FLASHRT_CONFIG` 指向容器内或本机的 V4 配置，至少设置 `api_keys`、`allowed_input_dirs` 和数据目录。默认 Web 监听 `127.0.0.1:8000`。生产使用应配置足够随机的 API Key。密钥文件应仅允许当前用户读取。
 
-## 宿主机与容器
+## 容器身份与环境
 
-在宿主机检查现有网络和权限
+容器默认 root 运行启动脚本时，脚本创建或复用 `autoslice` 普通用户，再降权运行。可用 `AUTOSLICE_RUN_USER` 指定已有普通用户。仅处理专用数据、日志、状态和私有配置目录的权限，项目和虚拟环境不递归改权。该用户需要读取项目、虚拟环境及素材目录。已有权限不足时应调整相应挂载的读取权限。管理器仍拒绝 root 身份。
+
+默认状态目录为 `/var/lib/auto-slice-v4`，可通过 `AUTOSLICE_CONTAINER_STATE` 指定专用绝对路径。普通用户启动时沿用其现有权限和配置。脚本优先使用 `AUTOSLICE_PYTHON`、已激活的虚拟环境、项目的 `.venv` 或同级 `venvs` 目录中的对应环境，最后使用 `python3`。启动时不会安装依赖。
+
+Debian Slim 需要 Bash、Python、FFmpeg、ffprobe、`useradd` 和 `flock`。缺少系统工具时可在容器 root 终端安装
+
+~~~bash
+apt-get update
+apt-get install --no-install-recommends bash passwd util-linux coreutils ffmpeg
+~~~
+
+Python 3.13 或 riscv64 缺少 Pillow 预编译包时，可使用与该 Python 版本匹配的开发头文件编译。Debian 13 系统 Python 可安装以下构建依赖，再在现有虚拟环境中手动安装 Pillow
+
+~~~bash
+apt-get install --no-install-recommends build-essential python3-dev pkg-config \
+  libjpeg62-turbo-dev zlib1g-dev libfreetype6-dev liblcms2-dev \
+  libopenjp2-7-dev libtiff-dev libwebp-dev
+/workspace/venvs/auto-slice-v4.2/bin/python -m pip install --no-binary=Pillow 'Pillow>=10'
+~~~
+
+自编译 Python 需提供与其版本匹配的 `Python.h`。已安装成功的环境无需执行上述安装命令。
+
+## Demo 模式
+
+在容器内运行，自动启动模拟管理器、Web 和临时 FFmpeg 示例素材。脚本输出访问地址和测试 API Key。按 Ctrl+C 结束并清理子进程。不会启动 FlashRT 模型
+
+~~~bash
+cd /workspace/apps/auto-slice-v4.2
+export AUTOSLICE_PYTHON=/workspace/venvs/auto-slice-v4.2/bin/python
+bash bin/start_gui_demo.sh
+~~~
+
+直接执行 `python tests/gui_fixture.py` 也会在容器 root 下自动降权。Demo 的数据位于临时目录，退出时清理。
+
+管理器沿用全局互斥限制。同一网络命名空间已有管理器时，Demo 会报告启动失败并保留现有进程。可在独立容器中运行 Demo。
+
+## Production 模式
+
+先在宿主机检查网络及容器权限
 
 ~~~bash
 docker inspect --format '{{.Name}} {{.HostConfig.NetworkMode}} privileged={{.HostConfig.Privileged}}' k3-ai-host
 ~~~
 
-使用 host 网络时，容器可以访问宿主机的 `127.0.0.1:8799` 和宿主机浏览器可以访问容器的 `127.0.0.1:8000`。模型管理器令牌须通过受控方式提供给容器。Web 进程读取容器内的令牌文件。令牌与 API Key 不应提交到 Git。
+host 网络可使用 `http://127.0.0.1:8799`。桥接网络需使用容器可达的宿主机私有地址，并在管理器配置中限制 `allowed_clients`。Web 默认监听回环地址。远程访问可通过受控 SSH 隧道转发。
 
-桥接网络中容器的回环地址属于容器自身。需按现有网络配置提供管理器可达的宿主机私有地址，限制管理器 `allowed_clients`。Web 端口可由已配置的容器端口映射仅发布到宿主机回环地址。容器内监听地址通过 `FLASHRT_HOST` 设置，端口通过 `FLASHRT_PORT` 设置。脚本不会重建容器、修改防火墙、开启 privileged 或挂载 Docker Socket。远程使用时可通过受控 SSH 隧道访问宿主机的回环端口。
-
-## 一键启动
-
-将宿主机和容器各自需要的项目文件放在稳定目录。可在 `~/.config/auto-slice-v4/gui.env` 保存本地启动配置。该文件由 Bash 加载，权限应设为 `600`。以下路径按实际部署调整
+在宿主机的项目副本中，以普通用户启动已配置的真实管理器。配置和权重按 README 的准备步骤填写
 
 ~~~bash
-AUTOSLICE_CONTAINER=k3-ai-host
-AUTOSLICE_CONTAINER_ROOT=/workspace/apps/auto-slice-v4
-AUTOSLICE_MANAGER_CONFIG=/home/user/.config/auto-slice-v4/manager.json
-AUTOSLICE_MANAGER_URL=http://127.0.0.1:8799
-AUTOSLICE_MANAGER_TOKEN_FILE=/workspace/apps/auto-slice-v4/config/manager.token
-AUTOSLICE_PYTHON=/workspace/venv/bin/python
-FLASHRT_CONFIG=/workspace/apps/auto-slice-v4/code/config.json
-AUTOSLICE_GUI_URL=http://127.0.0.1:8000/
+cd "$HOME/auto-slice-v4"
+export AUTOSLICE_MANAGER_CONFIG="$HOME/.config/auto-slice-v4/manager.json"
+bash bin/gui_process.sh start manager
 ~~~
 
-`AUTOSLICE_MANAGER_CONFIG` 是宿主机路径，`AUTOSLICE_MANAGER_TOKEN_FILE` 和 `FLASHRT_CONFIG` 是容器路径。也可通过环境变量传入 `SMARTSLICE_API_KEYS`，或在 Web 配置中设置 `api_keys`。脚本只转发已列出的环境变量。省略 `AUTOSLICE_CONTAINER` 可在同一 Linux 环境启动两项服务。可用 `AUTOSLICE_HOST_PYTHON` 指定宿主机 Python。
+将管理器令牌通过受控方式放入容器的 `config/manager.token`，仅允许必要用户读取。容器 Web 会校验管理器连接，启动及停止 Web 时均不会启动或停止宿主机管理器。
+
+在容器内创建 Web 配置。以下命令仅在文件不存在时生成随机登录密钥，按实际素材目录修改 `allowed_input_dirs`
 
 ~~~bash
+cd /workspace/apps/auto-slice-v4.2
+if [ ! -e code/config.json ]; then
+  (umask 077; python3 - <<'PY'
+import json, secrets
+from pathlib import Path
+material = Path("/workspace/materials/auto-slice")
+config = {"host": "127.0.0.1", "port": 8000, "api_keys": [secrets.token_urlsafe(32)],
+          "allowed_input_dirs": [str(material)] if material.is_dir() else [],
+          "data_dir": "/var/lib/auto-slice-v4/data", "log_dir": "/var/lib/auto-slice-v4/logs"}
+with Path("code/config.json").open("x", encoding="utf-8") as stream:
+    json.dump(config, stream, ensure_ascii=False, indent=2)
+PY
+  )
+fi
+export AUTOSLICE_PYTHON=/workspace/venvs/auto-slice-v4.2/bin/python
+export FLASHRT_CONFIG="$PWD/code/config.json"
+export AUTOSLICE_MANAGER_URL=http://127.0.0.1:8799
+export AUTOSLICE_MANAGER_TOKEN_FILE="$PWD/config/manager.token"
 bash bin/start_gui_linux.sh
-bash bin/stop_gui_linux.sh
 ~~~
 
-打开脚本输出的地址，输入 API Key 登录。停止脚本只处理记录并核实身份的本次启动器进程。Web 服务停止时，未完成任务会在下次启动时重新排队。管理器只关闭其拥有的模型进程组。运行日志位于 `~/.local/state/auto-slice-v4/gui/`，可用 `AUTOSLICE_GUI_STATE` 调整。容器内与宿主机的状态目录各自独立。
+使用配置中的 API Key 登录。启动脚本输出访问地址，日志默认位于 `/var/lib/auto-slice-v4/gui/web.log`。停止 Web 和宿主机管理器分别执行
 
-也可前台运行 `bash bin/start_gui_manager.sh` 和 `bash bin/start_gui_web.sh`。可选桌面入口通过 `bash bin/install_gui_desktop.sh` 安装到当前用户的应用菜单。安装脚本不覆盖已有同名入口。
+~~~bash
+# 容器内
+bash bin/stop_gui_linux.sh
+# 宿主机普通用户，使用启动时相同的配置
+AUTOSLICE_MANAGER_CONFIG="$HOME/.config/auto-slice-v4/manager.json" bash bin/gui_process.sh stop manager
+~~~
+
+仅停止本启动器记录且核实身份的进程。Web 停止时，未完成任务会在下次启动时重新排队。直接前台执行 `bash bin/start_gui_web.sh` 时用 Ctrl+C 停止。
+
+更新时先在容器停止 Web，再检查工作区并拉取目标分支。保留本地配置、数据和现有虚拟环境
+
+~~~bash
+cd /workspace/apps/auto-slice-v4.2
+bash bin/stop_gui_linux.sh
+git status --short
+git fetch origin
+git pull --ff-only origin feature/v4.2-linux-gui
+bash bin/start_gui_linux.sh
+~~~
+
+拉取前有未提交的代码改动时先处理改动。环境变量可保存在当前用户的 `~/.config/auto-slice-v4/gui.env`，该文件权限应为 `600`。同机普通 Linux 可通过 `bash bin/start_gui_linux.sh` 启停 Web 和管理器。宿主机也可用 `AUTOSLICE_CONTAINER` 和 `AUTOSLICE_CONTAINER_ROOT` 指定容器，由宿主机 Docker CLI 执行容器脚本。可选桌面入口通过 `bash bin/install_gui_desktop.sh` 安装。
 
 ## 工作台操作
 

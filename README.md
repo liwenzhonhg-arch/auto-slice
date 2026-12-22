@@ -4,6 +4,16 @@ V4.2 提供离线中文 Web 工作台。可上传或选择素材、配置各阶�
 
 Linux 启动、容器网络、鉴权及桌面入口见 [Linux 工作台指南](docs/LINUX_GUI.md)。界面与 API 的实现见 [ARCHITECTURE.md](ARCHITECTURE.md)，验证范围见 [TEST_REPORT.md](TEST_REPORT.md)。K3 实机验收尚未完成。
 
+容器 root 可直接启动脚本。脚本会创建或复用普通用户并降权。Demo 在容器内使用模拟模型，Production 连接宿主机已启动的 Model Manager。
+
+~~~bash
+cd /workspace/apps/auto-slice-v4.2
+export AUTOSLICE_PYTHON=/workspace/venvs/auto-slice-v4.2/bin/python
+bash bin/start_gui_demo.sh
+~~~
+
+Demo 按 Ctrl+C 退出。生产启动、停止、更新及配置步骤见 [Linux 工作台指南](docs/LINUX_GUI.md)。
+
 V4 在 V3 的处理算法上增加宿主机模型管理和批量调度。项目独立保存在新目录，原有版本、素材和历史结果无需改动。
 
 本地基线为 V3 开发提交 `43d37fc38e876eb64e710e2fd57eb522c5a8b0ef`。当前开发机无法认证访问 K3 宿主机，容器中的实际提交和网络模式仍需现场核对。验证范围见 [TEST_REPORT.md](TEST_REPORT.md)。
@@ -78,7 +88,7 @@ docker exec -i k3-ai-host sh -c 'umask 077; set -C; cat > /workspace/apps/auto-s
 cd /workspace/apps/auto-slice-v4
 export AUTOSLICE_MANAGER_URL=http://127.0.0.1:8799
 export AUTOSLICE_MANAGER_TOKEN_FILE="$PWD/config/manager.token"
-export AUTOSLICE_PYTHON=/workspace/apps/auto-slice/runtime/venv/bin/python
+export AUTOSLICE_PYTHON=/workspace/venvs/auto-slice-v4.2/bin/python
 
 bash bin/start_v4.sh single /workspace/materials/auto-slice/video.mp4 /workspace/results/auto-slice/v4-single
 bash bin/start_v4.sh batch /workspace/materials/auto-slice/*.mp4 \
@@ -190,7 +200,7 @@ bash "$V4_HOST/bin/stop_manager.sh" "$CONF/manager.json"
 bash bin/test_v4.sh
 ~~~
 
-测试需要 Linux 普通用户、V3 依赖和 FFmpeg。测试使用模拟模型进程，不需要 K3。真实硬件对照可在现场使用同一素材和配置运行
+测试需要 Linux、项目依赖和 FFmpeg。容器 root 执行测试时会自动降权。测试使用模拟模型进程，不需要 K3。真实硬件对照可在现场使用同一素材和配置运行
 
 ~~~bash
 python3 scripts/benchmark_v3_v4.py /workspace/materials/auto-slice/video.mp4 \

@@ -51,8 +51,13 @@ class V4Integration(unittest.TestCase):
         self.token = self.root / "token"
         self.token.write_text(TOKEN, encoding="utf-8")
         self.token.chmod(0o600)
-        self.port = free_port()
-        self.ports = {r: free_port() for r in ("asr", "llm", "embedding")}
+        ports = []
+        while len(ports) < 4:
+            port = free_port()
+            if port not in ports:
+                ports.append(port)
+        self.port = ports[0]
+        self.ports = dict(zip(("asr", "llm", "embedding"), ports[1:]))
         self.url = f"http://127.0.0.1:{self.port}"
         self.cfg = self.root / "manager.json"
         weights = {}
@@ -72,7 +77,10 @@ class V4Integration(unittest.TestCase):
                 "--lock", str(self.root / "resource.lock"), "--weights", weights[r]["path"]]} for r in self.ports}}
         self.proc = None
         self.log = (self.root / "manager.log").open("w+")
-        self.env = dict(os.environ, AUTOSLICE_MANAGER_TOKEN=TOKEN, PYTHONDONTWRITEBYTECODE="1")
+        self.env = {k: v for k, v in os.environ.items()
+                    if not k.startswith(("FLASHRT_", "AUTOSLICE_", "SMARTSLICE_"))}
+        self.env.update(AUTOSLICE_MANAGER_TOKEN=TOKEN, PYTHONDONTWRITEBYTECODE="1",
+                        FLASHRT_DATA_DIR=str(self.root / "data"), FLASHRT_LOG_DIR=str(self.root / "logs"))
         self.start_manager()
 
     def start_manager(self):
@@ -80,8 +88,14 @@ class V4Integration(unittest.TestCase):
         self.proc = subprocess.Popen([sys.executable, str(ROOT / "host" / "model_manager.py"),
             "--config", str(self.cfg)], env=self.env, stdout=self.log, stderr=subprocess.STDOUT)
         self.client = ManagerClient(self.url, token=TOKEN)
+
+        def ready():
+            if self.proc.poll() is not None:
+                raise AssertionError("Manager process exited")
+            return self.client.request("/v1/status")
+
         try:
-            wait_for(lambda: self.client.request("/v1/status"))
+            wait_for(ready)
         except AssertionError:
             self.log.flush()
             self.log.seek(0)

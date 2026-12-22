@@ -48,7 +48,7 @@ class MaintenanceTests(unittest.TestCase):
         cls.server.server_close()
 
     def setUp(self):
-        self.temp = tempfile.TemporaryDirectory(prefix=".test-", dir=ROOT)
+        self.temp = tempfile.TemporaryDirectory(prefix="autoslice-test-")
         self.path = Path(self.temp.name)
         self.events = self.path / "events.jsonl"
         self.config_patch = patch.dict(config._cfg, self.cfg, clear=True)

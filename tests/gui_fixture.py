@@ -5,7 +5,6 @@ import os
 import signal
 import subprocess
 import sys
-import threading
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -60,7 +59,11 @@ class GuiFixture(unittest.TestCase):
     def stop_web(self):
         if self.web and self.web.poll() is None:
             self.web.terminate()
-            self.web.wait(timeout=20)
+            try:
+                self.web.wait(timeout=20)
+            except subprocess.TimeoutExpired:
+                self.web.kill()
+                self.web.wait()
         self.web = None
 
     def tearDown(self):
@@ -104,10 +107,30 @@ class GuiFixture(unittest.TestCase):
                                 seconds=120)
 
 
-if __name__ == "__main__":
+def run_demo():
+    if sys.platform != "linux":
+        raise SystemExit("The GUI demo requires Linux")
+    if os.geteuid() == 0:
+        sys.path.insert(0, str(ROOT))
+        from scripts.container_runtime import run_as_container_user
+        try:
+            run_as_container_user("demo", [sys.executable, "-B", str(Path(__file__).resolve()), *sys.argv[1:]])
+        except (OSError, ValueError, RuntimeError) as exc:
+            raise SystemExit("Auto-Slice container startup: " + str(exc)) from None
+    # Never let a demo use a production endpoint, token, or output directory.
+    for key in list(os.environ):
+        if key.startswith(("FLASHRT_", "AUTOSLICE_", "SMARTSLICE_")):
+            del os.environ[key]
+    os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    def interrupt(*_):
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, interrupt)
     test = GuiFixture()
-    test.setUp()
+    test.proc = test.web = test.log = test.web_log = test.temp = None
     try:
+        test.setUp()
         test.stop_web()
         test.stop_manager()
         test.configure_registry()
@@ -119,9 +142,23 @@ if __name__ == "__main__":
             test.video(name)
         test.start_web()
         print("GUI fixture:", test.web_url, "API key:", API_KEY, flush=True)
-        done = threading.Event()
-        signal.signal(signal.SIGTERM, lambda *_: done.set())
-        signal.signal(signal.SIGINT, lambda *_: done.set())
-        done.wait()
+        while True:
+            signal.pause()
+    except KeyboardInterrupt:
+        pass
     finally:
-        test.tearDown()
+        try:
+            test.stop_web()
+        finally:
+            try:
+                test.stop_manager()
+            finally:
+                for stream in (test.web_log, test.log):
+                    if stream:
+                        stream.close()
+                if test.temp:
+                    test.temp.cleanup()
+
+
+if __name__ == "__main__":
+    run_demo()

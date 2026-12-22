@@ -2,8 +2,17 @@
 set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "$0")/.." && pwd)"
 source "$ROOT/bin/gui_environment.sh"
+if gui_is_container; then
+  AUTOSLICE_PYTHON="$(gui_python "$ROOT")"
+  export AUTOSLICE_PYTHON
+  gui_drop_root "$ROOT" production 0 "$0" "$@"
+  export AUTOSLICE_IN_CONTAINER=1
+  bash "$ROOT/bin/gui_process.sh" start web
+  echo "Open ${AUTOSLICE_GUI_URL:-http://127.0.0.1:8000/}"
+  exit 0
+fi
 CONTAINER="${AUTOSLICE_CONTAINER:-}"
-CONTAINER_ROOT="${AUTOSLICE_CONTAINER_ROOT:-/workspace/apps/auto-slice-v4}"
+CONTAINER_ROOT="${AUTOSLICE_CONTAINER_ROOT:-/workspace/apps/$(basename -- "$ROOT")}"
 if [[ -n "$CONTAINER" ]]; then
   command -v docker >/dev/null
   docker inspect --format 'Network={{.HostConfig.NetworkMode}} Privileged={{.HostConfig.Privileged}}' "$CONTAINER"

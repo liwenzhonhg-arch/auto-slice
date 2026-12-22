@@ -19,7 +19,7 @@ from state import write_json
 @unittest.skipUnless(shutil.which("ffmpeg") and shutil.which("ffprobe"), "FFmpeg required")
 class StrictFFmpegAcceptance(unittest.TestCase):
     def test_real_silence_detection_planning_and_export(self):
-        with tempfile.TemporaryDirectory(dir=ROOT) as temp:
+        with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             work = root / "work"
             work.mkdir()
