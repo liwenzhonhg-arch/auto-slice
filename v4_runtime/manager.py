@@ -1,0 +1,773 @@
+"""Single-owner FlashRT process manager and authenticated local HTTP proxy.
+
+Linux only. All model commands come from the host configuration.
+"""
+import argparse
+import fcntl
+import hashlib
+import hmac
+import io
+import ipaddress
+import json
+import math
+import os
+import re
+import signal
+import socket
+import struct
+import subprocess
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+import uuid
+import wave
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .processes import (external_processes, fingerprint, group_processes, group_usage,
+                        member_identities, process_info, same_process, verified_members)
+
+ROLES = ("asr", "llm", "embedding")
+ROUTES = {
+    "asr": {("GET", "/v1/models"), ("GET", "/v1/audio/spec"), ("POST", "/v1/audio/transcriptions")},
+    "llm": {("GET", "/v1/models"), ("POST", "/v1/chat/completions")},
+    "embedding": {("GET", "/v1/models"), ("POST", "/v1/embeddings")},
+}
+MAX_BODY = 32 * 1024 * 1024
+MAX_RESPONSE = 128 * 1024 * 1024
+
+
+class ManagerError(RuntimeError):
+    def __init__(self, code, message):
+        super().__init__(message)
+        self.code = code
+
+
+def atomic_json(path, value):
+    tmp = path.with_name(path.name + ".tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        json.dump(value, f, ensure_ascii=False, allow_nan=False)
+        f.write("\n")
+    os.replace(tmp, path)
+
+
+def read_config(path):
+    path = Path(path).resolve()
+    cfg = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(cfg, dict) or set(cfg.get("models", {})) != set(ROLES):
+        raise ValueError("Configure exactly asr, llm and embedding models")
+    host = ipaddress.ip_address(cfg.get("listen_host", "127.0.0.1"))
+    if host.is_unspecified or host.is_multicast or not (host.is_loopback or host.is_private):
+        raise ValueError("Listen on a specific loopback or private host address")
+    networks = [ipaddress.ip_network(n) for n in cfg.get("allowed_clients", ["127.0.0.0/8", "::1/128"])]
+    if not networks:
+        raise ValueError("At least one allowed client network is required")
+    runtime_env = {k: v for k, v in os.environ.items()
+                   if (k.startswith(("FLASHRT_", "SPERT_", "SPACEMIT_")) or k in ("LD_LIBRARY_PATH", "LD_PRELOAD"))
+                   and not re.search(r"(TOKEN|KEY|PASSWORD|SECRET)", k, re.IGNORECASE)}
+    for role, model in cfg["models"].items():
+        url = urlsplit(model["base_url"])
+        if (url.scheme != "http" or not url.hostname or not ipaddress.ip_address(url.hostname).is_loopback
+                or not url.port or url.path not in ("", "/") or url.query or url.fragment or url.username):
+            raise ValueError(role + ": base_url must be a loopback HTTP address with a port")
+        model["base_url"] = model["base_url"].rstrip("/")
+        if not all(isinstance(model.get(k), str) and model[k].strip() for k in ("model_id", "revision")):
+            raise ValueError(role + ": model_id and revision are required")
+        argv = model.get("argv")
+        if not isinstance(argv, list) or not argv or any(not isinstance(a, str) or not a or "\0" in a for a in argv):
+            raise ValueError(role + ": argv must be a nonempty string array")
+        launch = json.dumps({"argv": argv, "runtime_env": runtime_env}, sort_keys=True, separators=(",", ":"))
+        model["launch_sha256"] = hashlib.sha256(launch.encode("utf-8")).hexdigest()
+        if role == "asr" and model.get("probe_audio"):
+            audio = Path(model["probe_audio"]).expanduser()
+            audio = (path.parent / audio).resolve() if not audio.is_absolute() else audio.resolve()
+            if not audio.is_file() or audio.stat().st_size > 2 * 1024 * 1024:
+                raise ValueError("ASR probe_audio must be a WAV file of at most 2 MiB")
+            model["probe_audio"] = str(audio)
+    urls = [m["base_url"] for m in cfg["models"].values()]
+    if len(set(urls)) != len(urls):
+        raise ValueError("Each model needs a distinct endpoint")
+    cfg["listen_host"] = str(host)
+    cfg["allowed_clients"] = networks
+    cfg["listen_port"] = int(cfg.get("listen_port", 8799))
+    if not 1 <= cfg["listen_port"] <= 65535:
+        raise ValueError("Invalid listen_port")
+    for key, default in (("startup_timeout", 180), ("stop_timeout", 30), ("kill_timeout", 10),
+                         ("request_timeout", 600), ("drain_seconds", 30), ("lease_seconds", 120)):
+        value = cfg.get(key, default)
+        if type(value) not in (int, float) or not 0 < value <= 86400:
+            raise ValueError("Invalid " + key)
+        cfg[key] = value
+    state = Path(cfg.get("state_dir", "~/.local/state/auto-slice-v4")).expanduser()
+    cfg["state_dir"] = (path.parent / state).resolve() if not state.is_absolute() else state.resolve()
+    token = os.environ.get("AUTOSLICE_MANAGER_TOKEN")
+    if not token:
+        token_path = Path(cfg["token_file"]).expanduser()
+        if not token_path.is_absolute():
+            token_path = path.parent / token_path
+        st = token_path.stat()
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise ValueError("Token file must be owned by the current user and private")
+        token = token_path.read_text(encoding="utf-8").strip()
+    if len(token) < 32 or not re.fullmatch(r"[A-Za-z0-9_-]+", token):
+        raise ValueError("Manager token must contain at least 32 URL-safe characters")
+    cfg["token"] = token
+    cfg["external_process_names"] = cfg.get("external_process_names", ["flashcli"])
+    return cfg
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None
+
+
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+
+
+def upstream(url, method="GET", data=None, content_type=None, timeout=5, key=None, probe=False):
+    headers = {"Accept": "application/json"}
+    if content_type:
+        headers["Content-Type"] = content_type
+    if key:
+        headers["Authorization"] = "Bearer " + key
+    if probe:
+        headers["X-Auto-Slice-Readiness"] = "1"
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        response = OPENER.open(req, timeout=timeout)
+    except urllib.error.HTTPError as exc:
+        response = exc
+    with response:
+        body = response.read(MAX_RESPONSE + 1)
+        if len(body) > MAX_RESPONSE:
+            raise ValueError("Upstream response exceeds the size limit")
+        return response.status, body, response.headers.get("Content-Type", "application/json")
+
+
+def probe_wav():
+    """A short valid PCM input for the ASR readiness request."""
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as audio:
+        audio.setparams((1, 2, 16000, 0, "NONE", "not compressed"))
+        audio.writeframes(b"".join(struct.pack("<h", int(3000 * math.sin(2 * math.pi * 440 * n / 16000)))
+                                   for n in range(16000)))
+    return buf.getvalue()
+
+
+def probe_request(role, model):
+    if role == "asr":
+        audio = Path(model["probe_audio"]).read_bytes() if model.get("probe_audio") else probe_wav()
+        boundary = "autoslice-probe-" + uuid.uuid4().hex
+        fields = [("model", model["model_id"]), ("response_format", "verbose_json"),
+                  ("timestamp_granularities[]", "word"), ("timestamp_granularities[]", "segment")]
+        parts = [(f"--{boundary}\r\nContent-Disposition: form-data; name=\"{k}\"\r\n\r\n{v}\r\n").encode()
+                 for k, v in fields]
+        parts += [(f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"probe.wav\"\r\n"
+                   "Content-Type: audio/wav\r\n\r\n").encode(), audio, f"\r\n--{boundary}--\r\n".encode()]
+        return "/v1/audio/transcriptions", b"".join(parts), "multipart/form-data; boundary=" + boundary
+    body = ({"model": model["model_id"], "messages": [{"role": "user", "content": "Hello"}],
+             "max_tokens": 1, "stream": False} if role == "llm" else
+            {"model": model["model_id"], "input": "ready"})
+    return ("/v1/chat/completions" if role == "llm" else "/v1/embeddings",
+            json.dumps(body).encode(), "application/json")
+
+
+class Controller:
+    def __init__(self, cfg):
+        self.cfg = cfg
+        # Linux abstract sockets share the host network namespace and are
+        # released automatically if the manager exits.
+        self.singleton = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            self.singleton.bind("\0auto-slice-v4-flashrt-manager")
+        except OSError as exc:
+            self.singleton.close()
+            raise RuntimeError("Another Auto-Slice Model Manager is running") from exc
+        self.current_cpu = None
+        self.ready_at = None
+        self.last_external_check = 0
+        self.root = cfg["state_dir"]
+        self.root.mkdir(mode=0o700, parents=True, exist_ok=True)
+        st = self.root.stat()
+        if st.st_uid != os.getuid() or st.st_mode & 0o077:
+            raise ValueError("Manager state directory must be owned by the current user and private")
+        self.lock_file = (self.root / "manager.lock").open("a+")
+        try:
+            fcntl.flock(self.lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            self.lock_file.close()
+            raise RuntimeError("Another Model Manager owns this state directory") from exc
+        self.lock = threading.RLock()
+        self.owner = None
+        self.deadline = 0
+        self.role = None
+        self.proc = None
+        self.identity = None
+        self.log_handle = None
+        self.last_role = None
+        self.stats = {}
+        self.owned_path = self.root / "owned.json"
+        self.pid_path = self.root / "manager.json"
+        self.recover_owned()
+        atomic_json(self.pid_path, fingerprint(os.getpid()))
+
+    def event(self, kind, task=None, **fields):
+        row = {"time": time.time(), "kind": kind, "session": self.owner, "task": task, **fields}
+        with (self.root / "events.jsonl").open("a", encoding="utf-8") as f:
+            f.write(json.dumps(row, ensure_ascii=False, allow_nan=False) + "\n")
+
+    def recover_owned(self):
+        if not self.owned_path.exists():
+            return
+        saved = json.loads(self.owned_path.read_text(encoding="utf-8"))
+        ident = saved["identity"]
+        if same_process(ident):
+            if ident["uid"] != os.getuid() or ident["group"] != ident["pid"] or ident["session"] != ident["pid"]:
+                raise RuntimeError("Invalid saved process identity; manual inspection required")
+            self.identity = ident
+            self.role = saved["role"]
+            self.stop_model("recover")
+        elif group_processes(ident["pid"]):
+            raise RuntimeError("An unverified process group remains; inspect it before starting the manager")
+        else:
+            self.owned_path.unlink()
+
+    def task_stats(self, task):
+        return self.stats["by_task"].setdefault(task, {"loads": 0, "load_seconds": 0.0,
+            "http_requests": 0, "readiness_probes": 0, "inference_requests": 0,
+            "readiness_inference_seconds": 0.0,
+            "inference_seconds": 0.0, "input_tokens": None, "output_tokens": None})
+
+    def sample(self):
+        proc = self.proc
+        usage = group_usage(proc.pid) if proc else None
+        if usage:
+            self.current_cpu = max(self.current_cpu or 0, usage["cpu_seconds"])
+            if self.owner and self.stats:
+                self.stats["peak_model_rss_bytes"] = max(self.stats["peak_model_rss_bytes"] or 0, usage["rss_bytes"])
+        return usage
+
+    def stop_model(self, reason):
+        if not self.identity:
+            return
+        ident, role = self.identity, self.role
+        self.sample()
+        group = ident["pid"]
+        members = group_processes(group)
+        if members:
+            if not same_process(ident) or any(p["uid"] != os.getuid() for p in members):
+                raise ManagerError(503, "Cannot verify ownership of the remaining model process group")
+            known = member_identities(members)
+            start = time.monotonic()
+            try:
+                os.killpg(group, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+            end = start + self.cfg["stop_timeout"]
+            while group_processes(group) and time.monotonic() < end:
+                time.sleep(.05)
+            remaining = group_processes(group)
+            if remaining:
+                if not verified_members(remaining, known, os.getuid()):
+                    raise ManagerError(503, "Cannot verify the remaining model process group before stopping it")
+                try:
+                    os.killpg(group, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                end = time.monotonic() + self.cfg["kill_timeout"]
+                while group_processes(group) and time.monotonic() < end:
+                    time.sleep(.05)
+            if group_processes(group):
+                raise ManagerError(503, "Owned model process group did not exit")
+            elapsed = time.monotonic() - start
+        else:
+            elapsed = 0.0
+        if self.proc:
+            self.proc.poll()
+        if self.log_handle:
+            self.log_handle.close()
+        self.proc = self.log_handle = self.identity = self.role = None
+        self.ready_at = None
+        self.owned_path.unlink(missing_ok=True)
+        if self.owner and self.stats:
+            self.stats["unload_seconds"] += elapsed
+            if self.current_cpu is not None:
+                self.stats["model_cpu_seconds_sampled"] = (self.stats["model_cpu_seconds_sampled"] or 0) + self.current_cpu
+        self.current_cpu = None
+        self.event("unload", role=role, seconds=elapsed, reason=reason)
+
+    def check_external(self, owned_group=None, owned_role=None):
+        found = external_processes(self.cfg["external_process_names"], owned_group)
+        if found:
+            raise ManagerError(409, "External FlashRT serving processes detected: " + json.dumps(found))
+        for role, model in self.cfg["models"].items():
+            if role == owned_role:
+                continue
+            url = urlsplit(model["base_url"])
+            try:
+                with socket.create_connection((url.hostname, url.port), timeout=.25):
+                    raise ManagerError(409, f"External listener on the {role} endpoint")
+            except OSError:
+                pass
+
+    def model_key(self, role):
+        name = self.cfg["models"][role].get("api_key_env")
+        return os.environ.get(name) if name else None
+
+    def ready(self, role, task):
+        model = self.cfg["models"][role]
+        for path in (("/v1/models", "/v1/audio/spec") if role == "asr" else ("/v1/models",)):
+            try:
+                self.stats["http_requests"] += 1
+                self.stats["readiness_probes"] += 1
+                if task:
+                    ts = self.task_stats(task)
+                    ts["http_requests"] += 1
+                    ts["readiness_probes"] += 1
+                status, body, _ = upstream(model["base_url"] + path, timeout=1, key=self.model_key(role))
+                if status in (404, 405):
+                    continue
+                if status != 200:
+                    return False
+                obj = json.loads(body)
+                rows = obj.get("data") if path == "/v1/models" else obj.get("models")
+                return isinstance(rows, list) and any(isinstance(r, dict) and r.get("id") == model["model_id"] for r in rows)
+            except (OSError, ValueError, urllib.error.URLError, AttributeError):
+                return False
+        return False
+
+    def confirm_inference(self, role, task, deadline):
+        model = self.cfg["models"][role]
+        path, body, content_type = probe_request(role, model)
+        self.stats["http_requests"] += 1
+        self.stats["readiness_probes"] += 1
+        ts = self.task_stats(task) if task else None
+        if ts:
+            ts["http_requests"] += 1
+            ts["readiness_probes"] += 1
+        started = time.monotonic()
+        try:
+            remaining = deadline - started
+            if remaining <= 0:
+                raise ManagerError(503, f"{role} startup timeout before inference readiness check")
+            try:
+                status, data, _ = upstream(model["base_url"] + path, "POST", body, content_type,
+                                           min(remaining, self.cfg["request_timeout"]), self.model_key(role), probe=True)
+            except (OSError, ValueError, urllib.error.URLError) as exc:
+                time.sleep(self.cfg["drain_seconds"])
+                raise ManagerError(503, f"{role} readiness request failed") from exc
+            try:
+                obj = json.loads(data)
+                if status != 200 or not isinstance(obj, dict):
+                    raise ValueError("Invalid response")
+                if role == "asr":
+                    valid = isinstance(obj.get("text"), str)
+                    actual = (obj.get("x_gateway") or {}).get("model")
+                elif role == "llm":
+                    valid = (isinstance(obj.get("choices"), list) and bool(obj["choices"])
+                             and isinstance(obj["choices"][0].get("message"), dict))
+                    actual = obj.get("model")
+                else:
+                    rows = obj.get("data")
+                    vector = rows[0].get("embedding") if isinstance(rows, list) and rows else None
+                    valid = (isinstance(vector, list) and bool(vector) and any(vector)
+                             and all(type(v) in (int, float) and math.isfinite(v) for v in vector))
+                    actual = obj.get("model")
+                if not valid or actual and actual != model["model_id"]:
+                    raise ValueError("Invalid response")
+            except (ValueError, TypeError, AttributeError, KeyError) as exc:
+                raise ManagerError(503, f"{role} inference readiness check returned an invalid response (HTTP {status})") from exc
+        finally:
+            elapsed = time.monotonic() - started
+            self.stats["readiness_inference_seconds"] += elapsed
+            if ts:
+                ts["readiness_inference_seconds"] += elapsed
+            self.event("readiness_inference", task, role=role, seconds=elapsed)
+
+    def ensure(self, role, task=None):
+        if self.role == role and self.proc and self.proc.poll() is None:
+            if time.monotonic() - self.last_external_check > 2:
+                try:
+                    self.check_external(self.proc.pid, self.role)
+                except ManagerError:
+                    self.stop_model("external_resource_detected")
+                    raise
+                self.last_external_check = time.monotonic()
+            return
+        if self.identity:
+            self.stop_model("switch" if self.role != role else "process_exited")
+        self.check_external()
+        model = self.cfg["models"][role]
+        start = time.monotonic()
+        log = (self.root / (role + ".log")).open("ab", buffering=0)
+        try:
+            env = {k: v for k, v in os.environ.items()
+                   if k not in ("AUTOSLICE_MANAGER_TOKEN", "AUTOSLICE_MANAGER_TOKEN_FILE")}
+            proc = subprocess.Popen(model["argv"], stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
+                                    start_new_session=True, close_fds=True, env=env)
+        except OSError as exc:
+            log.close()
+            self.event("load_failed", task, role=role, reason=type(exc).__name__)
+            raise ManagerError(503, f"Cannot start {role}: {type(exc).__name__}") from exc
+        self.proc, self.log_handle, self.role = proc, log, role
+        try:
+            self.identity = fingerprint(proc.pid)
+            atomic_json(self.owned_path, {"role": role, "identity": self.identity})
+            deadline = start + self.cfg["startup_timeout"]
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    raise ManagerError(503, f"{role} exited during startup, code {proc.returncode}")
+                if self.ready(role, task):
+                    self.confirm_inference(role, task, deadline)
+                    elapsed = time.monotonic() - start
+                    self.ready_at = time.time()
+                    self.stats["loads"] += 1
+                    self.stats["load_seconds"] += elapsed
+                    if task:
+                        ts = self.task_stats(task)
+                        ts["loads"] += 1
+                        ts["load_seconds"] += elapsed
+                    self.sample()
+                    self.last_external_check = time.monotonic()
+                    if self.last_role and self.last_role != role:
+                        self.stats["switches"] += 1
+                    self.last_role = role
+                    self.event("load", task, role=role, seconds=elapsed, usage=group_usage(proc.pid))
+                    return
+                time.sleep(.1)
+            raise ManagerError(503, f"{role} did not become ready before the startup timeout")
+        except Exception as exc:
+            if self.identity:
+                self.stop_model("startup_failed")
+            else:
+                # The child exited before its identity could be recorded.
+                proc.poll()
+                log.close()
+                self.proc = self.log_handle = self.role = None
+            self.event("load_failed", task, role=role, reason=type(exc).__name__)
+            if isinstance(exc, ManagerError):
+                raise
+            raise ManagerError(503, f"Cannot verify {role} startup") from exc
+
+    def expire(self):
+        if self.owner and time.monotonic() >= self.deadline:
+            self.stop_model("lease_expired")
+            self.event("lease_expired")
+            self.owner = self.last_role = None
+            self.stats = {}
+
+    def require_owner(self, session):
+        self.expire()
+        if self.owner != session:
+            raise ManagerError(409, "Acquire the model lease before using the service")
+
+    def touch(self):
+        self.deadline = time.monotonic() + self.cfg["lease_seconds"]
+
+    def acquire(self, session):
+        if not self.lock.acquire(blocking=False):
+            raise ManagerError(409, "Model Manager is busy")
+        try:
+            self.expire()
+            if self.owner and self.owner != session:
+                raise ManagerError(409, "Model lease is held by another task")
+            if not self.owner:
+                self.owner, self.last_role = session, None
+                self.stats = {"loads": 0, "switches": 0, "load_seconds": 0.0, "unload_seconds": 0.0,
+                              "inference_seconds": 0.0, "http_requests": 0, "input_tokens": None,
+                              "output_tokens": None, "peak_model_rss_bytes": None,
+                              "model_cpu_seconds_sampled": None, "readiness_probes": 0,
+                              "readiness_inference_seconds": 0.0,
+                              "inference_requests": 0, "by_task": {}}
+                self.event("lease_acquired")
+            self.touch()
+            return {"lease_seconds": self.cfg["lease_seconds"]}
+        finally:
+            self.lock.release()
+
+    def activate(self, session, task, role):
+        with self.lock:
+            self.require_owner(session)
+            self.ensure(role, task)
+            self.touch()
+            return {"role": role}
+
+    def renew(self, session):
+        with self.lock:
+            self.require_owner(session)
+            self.touch()
+            return {"lease_seconds": self.cfg["lease_seconds"]}
+
+    def release(self, session):
+        with self.lock:
+            self.require_owner(session)
+            self.stop_model("lease_released")
+            self.event("lease_released")
+            result = dict(self.stats)
+            self.owner = self.last_role = None
+            self.stats = {}
+            return result
+
+    def proxy(self, session, task, role, method, path, body, content_type):
+        with self.lock:
+            self.require_owner(session)
+            self.ensure(role, task)
+            self.touch()
+            started = time.monotonic()
+            try:
+                status, data, ctype = upstream(self.cfg["models"][role]["base_url"] + path, method,
+                                               body if method == "POST" else None, content_type,
+                                               self.cfg["request_timeout"], self.model_key(role))
+            except (OSError, ValueError, urllib.error.URLError) as exc:
+                elapsed = time.monotonic() - started
+                if method == "POST":
+                    self.stats["inference_seconds"] += elapsed
+                    self.stats["inference_requests"] += 1
+                    self.task_stats(task)["inference_seconds"] += elapsed
+                    self.task_stats(task)["inference_requests"] += 1
+                self.event("upstream_error", task, role=role, reason=type(exc).__name__, seconds=elapsed)
+                if method == "POST":
+                    # The server may still be computing after a transport timeout.
+                    # Wait for the configured drain interval, then stop and verify exit.
+                    time.sleep(self.cfg["drain_seconds"])
+                    self.stop_model("uncertain_request")
+                self.touch()
+                raise ManagerError(504, "Upstream request failed; owned model was stopped after draining") from exc
+            finally:
+                self.stats["http_requests"] += 1
+                self.task_stats(task)["http_requests"] += 1
+            elapsed = time.monotonic() - started
+            usage = group_usage(self.proc.pid) if self.proc else None
+            if usage:
+                self.stats["peak_model_rss_bytes"] = max(self.stats["peak_model_rss_bytes"] or 0, usage["rss_bytes"])
+            tokens = {}
+            if method == "POST":
+                self.stats["inference_seconds"] += elapsed
+                self.stats["inference_requests"] += 1
+                self.task_stats(task)["inference_seconds"] += elapsed
+                self.task_stats(task)["inference_requests"] += 1
+                try:
+                    obj = json.loads(data)
+                    report = obj.get("usage", {})
+                    for src, dst in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")):
+                        if type(report.get(src)) is int and report[src] >= 0:
+                            tokens[dst] = report[src]
+                            self.stats[dst] = (self.stats[dst] or 0) + report[src]
+                            ts = self.task_stats(task)
+                            ts[dst] = (ts[dst] or 0) + report[src]
+                except (ValueError, AttributeError):
+                    pass
+            self.event("inference" if method == "POST" else "probe", task, role=role, status=status,
+                       seconds=elapsed, usage=usage, **tokens)
+            self.touch()
+            return status, data, ctype
+
+    def status(self):
+        # Read-only metadata must remain available during a long inference.
+        proc = self.proc
+        info = process_info(proc.pid) if proc else None
+        running = bool(info and info["state"] != "Z" and self.identity and same_process(self.identity))
+        external = external_processes(self.cfg["external_process_names"], proc.pid if running else None)
+        listeners = []
+        for role, model in self.cfg["models"].items():
+            if role == self.role:
+                continue
+            url = urlsplit(model["base_url"])
+            try:
+                with socket.create_connection((url.hostname, url.port), timeout=.1):
+                    listeners.append(role)
+            except OSError:
+                pass
+        return {"role": self.role if running else None, "leased": self.owner is not None,
+                "model_process": {"pid": proc.pid if proc else None, "running": running,
+                                  "state": ("ready" if self.ready_at else "starting") if running
+                                           else ("exited" if proc else "stopped"),
+                                  "ready_last_confirmed_at": self.ready_at if running else None},
+                "external_processes": external,
+                "external_listeners": listeners,
+                "models": {r: {"model_id": m["model_id"], "revision": m["revision"],
+                               "launch_sha256": m["launch_sha256"]}
+                           for r, m in self.cfg["models"].items()},
+                "timeouts": {k: self.cfg[k] for k in ("startup_timeout", "stop_timeout", "kill_timeout",
+                                                    "request_timeout", "drain_seconds")},
+                "usage": group_usage(proc.pid) if proc else None}
+
+    def close(self):
+        with self.lock:
+            self.stop_model("manager_shutdown")
+            self.pid_path.unlink(missing_ok=True)
+            fcntl.flock(self.lock_file, fcntl.LOCK_UN)
+            self.lock_file.close()
+            self.singleton.close()
+
+
+class Server(ThreadingHTTPServer):
+    daemon_threads = False
+    allow_reuse_address = True
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "AutoSliceModelManager/4"
+
+    def setup(self):
+        super().setup()
+        self.connection.settimeout(30)
+
+    def log_message(self, *args):
+        pass
+
+    def reply(self, status, data, ctype="application/json"):
+        if not isinstance(data, bytes):
+            data = json.dumps(data, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", ctype.split("\r")[0].split("\n")[0])
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def authenticate(self):
+        addr = ipaddress.ip_address(self.client_address[0])
+        if not any(addr in net for net in self.server.cfg["allowed_clients"]):
+            raise ManagerError(403, "Client address is not allowed")
+        auth = self.headers.get("Authorization", "")
+        parts = auth[7:].split(".") if auth.startswith("Bearer ") else []
+        if (len(parts) not in (2, 3) or not hmac.compare_digest(parts[0], self.server.cfg["token"])
+                or not re.fullmatch(r"[0-9a-f]{32}", parts[1])
+                or len(parts) == 3 and not re.fullmatch(r"[0-9a-f]{20}", parts[2])):
+            raise ManagerError(401, "Invalid manager credentials")
+        return parts[1], parts[2] if len(parts) == 3 else None
+
+    def handle_request(self):
+        try:
+            session, task = self.authenticate()
+            path = self.path
+            if "?" in path or "#" in path:
+                raise ManagerError(404, "Unknown endpoint")
+            control = self.server.controller
+            if self.command == "GET" and path == "/v1/status":
+                return self.reply(200, control.status())
+            if self.command == "POST" and path in ("/v1/lease/acquire", "/v1/lease/renew", "/v1/lease/release"):
+                action = path.rsplit("/", 1)[1]
+                return self.reply(200, getattr(control, action)(session))
+            if self.command == "POST" and path.startswith("/v1/models/activate/"):
+                role = path.removeprefix("/v1/models/activate/")
+                if role not in ROLES or not task:
+                    raise ManagerError(400, "Valid model and task identity required")
+                return self.reply(200, control.activate(session, task, role))
+            parts = path.split("/", 2)
+            if len(parts) != 3 or parts[1] not in ROLES:
+                raise ManagerError(404, "Unknown endpoint")
+            role, route = parts[1], "/" + parts[2]
+            if (self.command, route) not in ROUTES[role]:
+                raise ManagerError(404, "Endpoint is not allowed for this model")
+            if not task:
+                raise ManagerError(400, "A task identity is required for proxy requests")
+            body, ctype = None, None
+            if self.command == "POST":
+                try:
+                    length = int(self.headers.get("Content-Length", "-1"))
+                except ValueError:
+                    length = -1
+                if not 0 <= length <= MAX_BODY or self.headers.get("Transfer-Encoding"):
+                    raise ManagerError(413, "Invalid request size")
+                ctype = self.headers.get("Content-Type", "")
+                if not (ctype.startswith("application/json") or ctype.startswith("multipart/form-data;")):
+                    raise ManagerError(415, "Unsupported content type")
+                body = self.rfile.read(length)
+                if len(body) != length:
+                    raise ManagerError(400, "Incomplete request body")
+            status, data, ctype = control.proxy(session, task, role, self.command, route, body, ctype)
+            self.reply(status, data, ctype)
+        except ManagerError as exc:
+            self.reply(exc.code, {"error": str(exc)})
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.reply(503, {"error": "Manager operation failed", "type": type(exc).__name__})
+
+    do_GET = handle_request
+    do_POST = handle_request
+
+
+def stop_manager(cfg):
+    path = cfg["state_dir"] / "manager.json"
+    saved = json.loads(path.read_text(encoding="utf-8"))
+    if saved["uid"] != os.getuid() or not same_process(saved):
+        raise RuntimeError("Manager process identity no longer matches")
+    os.kill(saved["pid"], signal.SIGTERM)
+    end = time.monotonic() + cfg["request_timeout"] + cfg["drain_seconds"] + cfg["stop_timeout"] + cfg["kill_timeout"] + 10
+    while same_process(saved) and time.monotonic() < end:
+        time.sleep(.1)
+    if same_process(saved):
+        raise RuntimeError("Manager is still draining requests; inspect its logs")
+    print("Model Manager stopped")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", required=True, type=Path)
+    parser.add_argument("--stop", action="store_true")
+    args = parser.parse_args()
+    if sys.platform != "linux":
+        parser.error("The host Model Manager requires Linux")
+    if os.geteuid() == 0:
+        parser.error("Run the host Model Manager as an ordinary user")
+    cfg = read_config(args.config)
+    if args.stop:
+        stop_manager(cfg)
+        return
+    control = Controller(cfg)
+    server = None
+    try:
+        server_cls = Server
+        if ":" in cfg["listen_host"]:
+            class IPv6Server(Server):
+                address_family = socket.AF_INET6
+            server_cls = IPv6Server
+        server = server_cls((cfg["listen_host"], cfg["listen_port"]), Handler)
+        server.cfg, server.controller = cfg, control
+
+        def shutdown(signum, frame):
+            threading.Thread(target=server.shutdown, daemon=True).start()
+
+        signal.signal(signal.SIGTERM, shutdown)
+        signal.signal(signal.SIGINT, shutdown)
+
+        def watchdog():
+            while not done.wait(min(1, cfg["lease_seconds"] / 3)):
+                control.sample()
+                if control.lock.acquire(blocking=False):
+                    try:
+                        control.expire()
+                    except (OSError, ManagerError):
+                        pass
+                    finally:
+                        control.lock.release()
+
+        done = threading.Event()
+        thread = threading.Thread(target=watchdog, daemon=True)
+        thread.start()
+        print(f"Model Manager listening on {cfg['listen_host']}:{cfg['listen_port']}", flush=True)
+        try:
+            server.serve_forever(poll_interval=.2)
+        finally:
+            done.set()
+            thread.join()
+    finally:
+        if server:
+            server.server_close()
+        control.close()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, ValueError, RuntimeError) as exc:
+        print("Model Manager:", exc, file=sys.stderr)
+        raise SystemExit(1)

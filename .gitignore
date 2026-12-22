@@ -26,3 +26,6 @@ _中间文件/
 *.gguf
 *.onnx
 *.partial
+*.token
+config/manager.json
+.auto-slice-v4/

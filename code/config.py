@@ -10,14 +10,17 @@ DEFAULTS = {
     "asr_base_url": "http://127.0.0.1:8790",
     "asr_model": "",
     "asr_bundle": "",
+    "asr_launch_sha256": "",
     "asr_api_key": "",
     "llm_base_url": "http://127.0.0.1:8791",
     "llm_model": "",
     "llm_bundle": "",
+    "llm_launch_sha256": "",
     "llm_api_key": "",
     "embedding_base_url": "http://127.0.0.1:8792",
     "embedding_model": "",
     "embedding_bundle": "",
+    "embedding_launch_sha256": "",
     "embedding_api_key": "",
     "request_timeout": 600,
     "http_retries": 2,
@@ -143,4 +146,4 @@ _cfg = load_config()
 def inference_identity():
     """Non-secret settings that can change generated results."""
     return {k: v for k, v in _cfg.items() if k.startswith(("asr_", "llm_", "embedding_"))
-            and not k.endswith("_api_key")}
+            and not k.endswith("_api_key") and not (k.endswith("_launch_sha256") and not v)}

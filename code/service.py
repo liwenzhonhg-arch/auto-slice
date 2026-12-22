@@ -198,7 +198,10 @@ def _do_slice(job):
         if m:
             update(jid, progress=int(40 * int(m.group(1)) / max(int(m.group(2)), 1)))
 
-    rc = _run_cmd(jid, [sys.executable, str(HERE / "run.py"), str(jf)], on_line)
+    command = ([sys.executable, str(HERE / "run_v4.py"), "single", str(jf)]
+               if os.environ.get("AUTOSLICE_V4_SERVICE") == "1"
+               else [sys.executable, str(HERE / "run.py"), str(jf)])
+    rc = _run_cmd(jid, command, on_line)
     if rc == 0 and (out / "timestamps.json").is_file():
         update(jid, text_ready=True)
     return rc
@@ -523,7 +526,18 @@ def healthz():
 
 @app.get("/v1/health", dependencies=[Depends(auth)], summary="检查应用和 FlashRT 服务")
 def health():
-    rs = envcheck.check_all()
+    if os.environ.get("AUTOSLICE_V4_SERVICE") == "1":
+        from v4_runtime.client import ManagerClient, ManagerClientError
+        rs = envcheck.check_all(models=())
+        try:
+            manager = ManagerClient(os.environ.get("AUTOSLICE_MANAGER_URL", "http://127.0.0.1:8799"),
+                                    token_file=os.environ.get("AUTOSLICE_MANAGER_TOKEN_FILE"))
+            manager.request("/v1/status")
+            rs.append(("ok", "Model Manager", "reachable"))
+        except (ValueError, OSError, ManagerClientError) as exc:
+            rs.append(("bad", "Model Manager", str(exc)))
+    else:
+        rs = envcheck.check_all()
     return {"ok": not any(r[0] == "bad" for r in rs), "checks": [{"status": s, "item": n, "message": m} for s, n, m in rs],
             "queue_length": _q.qsize()}
 

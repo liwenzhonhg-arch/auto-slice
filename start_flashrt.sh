@@ -3,7 +3,7 @@ set -euo pipefail
 ROOT="$(cd -- "$(dirname -- "$0")" && pwd)"
 VENV="${FLASHRT_VENV:-$ROOT/runtime/venv}"
 cd "$ROOT"
-[[ -x "$VENV/bin/python" ]] || { echo "Run install_flashrt.sh inside the container first." >&2; exit 2; }
-"$VENV/bin/python" code/envcheck.py --local-only
-"$VENV/bin/python" -c 'import sys; sys.path.insert(0,"code"); import config; print("Auto-Slice: http://%s:%s" % (config._cfg["host"], config._cfg["port"]))'
-exec "$VENV/bin/python" code/service.py
+export AUTOSLICE_PYTHON="${AUTOSLICE_PYTHON:-$VENV/bin/python}"
+[[ -x "$AUTOSLICE_PYTHON" ]] || { echo "Configure AUTOSLICE_PYTHON or the project venv first." >&2; exit 2; }
+"$AUTOSLICE_PYTHON" code/envcheck.py --local-only
+exec bash "$ROOT/bin/start_service_v4.sh"

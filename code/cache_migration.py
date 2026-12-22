@@ -9,6 +9,7 @@ import config
 from flashrt_client import validate_vectors
 from metrics import record
 from state import digest_data, digest_file, write_json, write_text
+from source_identity import normalize_sources
 from subtitles import sentence_words
 
 HERE = Path(__file__).resolve().parent
@@ -57,6 +58,20 @@ def scoped(settings, prefix):
     return {k: v for k, v in settings.items() if k.startswith(prefix + "_")}
 
 
+def compatible_settings(old, new, role, trust_legacy=False):
+    """Verify model identity and settings, with an explicit legacy launch exception."""
+    if old == new:
+        return True
+    model, revision, endpoint, launch = (role + suffix for suffix in
+                                        ("_model", "_bundle", "_base_url", "_launch_sha256"))
+    if trust_legacy and launch not in old and new.get(launch) and old.get(model) and old.get(revision):
+        new = {k: v for k, v in new.items() if k != launch}
+    return (bool(old.get(model) and old.get(revision))
+            and old.get(model) == new.get(model) and old.get(revision) == new.get(revision)
+            and {k: v for k, v in old.items() if k != endpoint}
+            == {k: v for k, v in new.items() if k != endpoint})
+
+
 def verified_outputs(work, marker, names):
     p = work / marker
     if not p.is_file():
@@ -93,7 +108,7 @@ def restore_words(source, rows):
     return rebuilt
 
 
-def import_caches(source_out, work, identity):
+def import_caches(source_out, work, identity, trust_legacy=False):
     source = Path(source_out).resolve() / "_中间文件"
     old = read(source / "job_state.json")["identity"]
     if old.get("video_sha256") != identity["video_sha256"]:
@@ -113,7 +128,13 @@ def import_caches(source_out, work, identity):
                      and old_stage.get("client") == new_stage.get("client")
                      and old_stage.get("words") == new_stage.get("words")
                      and old_stage.get("settings") == scoped(settings, "asr"))
-        asr_compatible = old_stage == new_stage or v2_import
+        old_implementation = {k: v for k, v in old_stage.items() if k != "settings"}
+        new_implementation = {k: v for k, v in new_stage.items() if k != "settings"}
+        if "sources" in old_implementation:
+            old_implementation["sources"] = normalize_sources(old_implementation["sources"])
+        same_implementation = old_implementation == new_implementation
+        asr_compatible = (same_implementation and compatible_settings(old_stage.get("settings", {}),
+                          new_stage.get("settings", {}), "asr", trust_legacy)) or v2_import
         emb_compatible = old.get("embedding_contract") in (identity["embedding_contract"],
             "49c008c423d240b22508ee3b3885a43d750ab8b8c8f865559109b7b417dca371")
     else:
@@ -121,7 +142,9 @@ def import_caches(source_out, work, identity):
     v2_import = version == 2 and locals().get("v2_import", False) and old_stage != new_stage
     old_asr = scoped(settings, "asr")
     new_asr = scoped(current, "asr")
-    settings_match = old_asr == new_asr or (v2_import and old_asr == {k: v for k, v in new_asr.items() if k not in V3_ASR_OPTIONS})
+    settings_match = (compatible_settings(old_asr, new_asr, "asr", trust_legacy) or
+                      (v2_import and compatible_settings(old_asr, {k: v for k, v in new_asr.items()
+                                                                  if k not in V3_ASR_OPTIONS}, "asr", trust_legacy)))
     report = {}
     legacy_embedding_sha256 = None
     names = ("audio.wav", "segments.json", "sentences.jsonl")
@@ -165,7 +188,10 @@ def import_caches(source_out, work, identity):
         report["asr"] = "已校验并复用；历史时间戳精度未知" if v2_import else "已校验并复用"
     embedding_marker = next((m for m in ("stage_4_plan.json", "stage_4.json")
                              if verified_outputs(source, m, ("embeddings.json",))), None)
-    if not emb_compatible or scoped(settings, "embedding") != scoped(current, "embedding"):
+    old_embedding = scoped(settings, "embedding")
+    new_embedding = scoped(current, "embedding")
+    embedding_rekey = None
+    if not emb_compatible or not compatible_settings(old_embedding, new_embedding, "embedding", trust_legacy):
         report["embedding"] = "重新运行，向量实现或模型配置不同"
     elif not embedding_marker:
         report["embedding"] = "重新运行，缺少通过哈希验证的向量缓存"
@@ -177,12 +203,16 @@ def import_caches(source_out, work, identity):
         validate_vectors(vectors, len(vectors))
         work.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source / "embeddings.json", work / "embeddings.json")
-        if version == 1 or old.get("embedding_contract") != identity.get("embedding_contract"):
+        if version == 1 or old.get("embedding_contract") != identity.get("embedding_contract") or old_embedding != new_embedding:
             legacy_embedding_sha256 = digest_file(work / "embeddings.json")
+            embedding_rekey = {"settings": old_embedding, "contract": old.get("embedding_contract"),
+                               "source_sha256": legacy_embedding_sha256}
         report["embedding"] = "已导入，分章时继续核对纠错文本和模型身份"
     work.mkdir(parents=True, exist_ok=True)
     write_json(work / "cache_import.json", {"source_identity_sha256": digest_data(old), "results": report,
-                                           "legacy_embedding_sha256": legacy_embedding_sha256})
+                                           "legacy_embedding_sha256": legacy_embedding_sha256,
+                                           "embedding_rekey": embedding_rekey,
+                                           "legacy_runtime_config_confirmed": trust_legacy})
     for kind, reason in report.items():
         record("cache_import", cache=kind, reason=reason)
         print(f"缓存 {kind}：{reason}", flush=True)

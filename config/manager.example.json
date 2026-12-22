@@ -1,0 +1,35 @@
+{
+  "listen_host": "127.0.0.1",
+  "listen_port": 8799,
+  "allowed_clients": ["127.0.0.0/8", "::1/128"],
+  "token_file": "manager.token",
+  "state_dir": "~/.local/state/auto-slice-v4",
+  "startup_timeout": 180,
+  "stop_timeout": 30,
+  "kill_timeout": 10,
+  "request_timeout": 600,
+  "drain_seconds": 30,
+  "lease_seconds": 120,
+  "external_process_names": ["flashcli"],
+  "models": {
+    "asr": {
+      "base_url": "http://127.0.0.1:8790",
+      "model_id": "REPLACE_WITH_ASR_HTTP_MODEL_ID",
+      "revision": "REPLACE_WITH_ASR_BUNDLE_REVISION",
+      "probe_audio": "",
+      "argv": ["/usr/local/bin/flashcli", "serve", "/absolute/path/to/asr.bundle", "--host", "127.0.0.1", "--port", "8790", "--accuracy-level", "0.99"]
+    },
+    "llm": {
+      "base_url": "http://127.0.0.1:8791",
+      "model_id": "REPLACE_WITH_LLM_HTTP_MODEL_ID",
+      "revision": "REPLACE_WITH_LLM_BUNDLE_REVISION",
+      "argv": ["/usr/local/bin/flashcli", "serve", "/absolute/path/to/llm.bundle", "--host", "127.0.0.1", "--port", "8791", "--accuracy-level", "0.99", "--max-seq", "4096"]
+    },
+    "embedding": {
+      "base_url": "http://127.0.0.1:8792",
+      "model_id": "REPLACE_WITH_EMBEDDING_HTTP_MODEL_ID",
+      "revision": "REPLACE_WITH_EMBEDDING_BUNDLE_REVISION",
+      "argv": ["/usr/local/bin/flashcli", "serve", "/absolute/path/to/embedding.bundle", "--host", "127.0.0.1", "--port", "8792", "--accuracy-level", "0.99"]
+    }
+  }
+}

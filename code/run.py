@@ -12,6 +12,7 @@ import config
 import envcheck
 from metrics import record
 from state import digest_data, digest_file, write_json
+from source_identity import check_snapshot, source_digest
 
 HERE = Path(__file__).resolve().parent
 STAGES = {
@@ -111,11 +112,11 @@ def execute(cmd, stage):
     if result.returncode:
         raise RuntimeError(f"Stage {stage} exited with code {result.returncode}")
 
-def identity(video, target, chapter_mode=None, output_options=None):
+def identity(video, target, chapter_mode=None, output_options=None, video_sha256=None):
     from cache_migration import embedding_contract, scoped, symbols
     settings = config.inference_identity()
     def sources(*names):
-        return {name: digest_file(HERE / name) for name in names}
+        return {name: source_digest(HERE / name) for name in names}
     stages = {}
     stages["1"] = {"sources": sources("step1_asr.py", "state.py"), "settings": scoped(settings, "asr"),
                    "client": symbols("flashrt_client.py", ["_json_object", "_multipart",
@@ -136,8 +137,8 @@ def identity(video, target, chapter_mode=None, output_options=None):
     stages["4"]["output_options"] = output_options or {}
     stages["5"]["output_options"] = output_options or {}
     if output_options and output_options.get("timestamps_only"):
-        stages["5"]["audio_export"] = digest_file(HERE / "audio_export.py")
-    return {"format": 2, "video_sha256": digest_file(video), "target": target, "inference": settings,
+        stages["5"]["audio_export"] = source_digest(HERE / "audio_export.py")
+    return {"format": 2, "video_sha256": video_sha256 or digest_file(video), "target": target, "inference": settings,
             "stages": stages, "embedding_contract": contract}
 
 def unique_asr_seconds(events):
@@ -308,10 +309,15 @@ def main(argv=None):
     parser.add_argument("--chapter-mode", choices=("balanced", "strict", "semantic"), help="Chapter planning mode")
     parser.add_argument("--semantic-only", action="store_true", help="Disable duration targets")
     parser.add_argument("--reuse-from", type=Path, help="Import verified ASR and embedding caches from an older output directory")
+    parser.add_argument("--trust-legacy-runtime-config", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--import-only", action="store_true", help="Import and inspect caches without contacting models or running stages")
+    parser.add_argument("--prepare-only", action="store_true", help="Prepare audio and segments without inference")
+    parser.add_argument("--scheduled", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.import_only and not args.reuse_from:
         parser.error("--import-only requires --reuse-from")
+    if args.trust_legacy_runtime_config and not args.reuse_from:
+        parser.error("--trust-legacy-runtime-config requires --reuse-from")
     if args.from_stage > args.stop_after:
         parser.error("--from-stage must not exceed --stop-after")
     if args.chapter_phase != "all" and (args.from_stage != 4 or args.stop_after != 4):
@@ -335,7 +341,9 @@ def main(argv=None):
         parser.error("Invalid chapter mode")
     if chapter_mode == "semantic":
         target = None
-    detected = media_type(video)
+    detected = job.get("media_type") if args.scheduled else media_type(video)
+    if detected not in ("video", "audio"):
+        raise ValueError("Invalid scheduled media type")
     output_options = {"timestamps_only": bool(args.timestamps_only or job.get("timestamps_only") or detected == "audio"),
                       "descriptions": bool(args.descriptions or job.get("descriptions")),
                       "subtitles": not (args.no_subtitles or job.get("no_subtitles", False)),
@@ -346,7 +354,13 @@ def main(argv=None):
     state_path = work / "job_state.json"
     if out.exists() and not state_path.exists() and any(out.iterdir()):
         raise ValueError("Output directory is not empty and has no verified job state; choose a new output directory")
-    ident = identity(video, target, chapter_mode, output_options)
+    video_sha256 = None
+    if args.scheduled:
+        check_snapshot(video, job.get("source_snapshot"))
+        video_sha256 = job.get("video_sha256")
+        if not isinstance(video_sha256, str) or len(video_sha256) != 64:
+            raise ValueError("Scheduled job has no verified source hash")
+    ident = identity(video, target, chapter_mode, output_options, video_sha256)
     if state_path.exists():
         if args.reuse_from:
             parser.error("--reuse-from requires a new output directory")
@@ -356,8 +370,9 @@ def main(argv=None):
             changed = [k for k, v in ident["stages"].items() if old.get("stages", {}).get(k) != v]
             raise ValueError("Input, configuration or stages changed (" + ",".join(changed or ["identity"]) +
                              "); use a new output directory with --reuse-from to import compatible caches")
-        state["resumed"] = True
-        state["resume_count"] = state.get("resume_count", 0) + 1
+        if not (args.scheduled and state.get("status") in ("paused", "done")):
+            state["resumed"] = True
+            state["resume_count"] = state.get("resume_count", 0) + 1
         mark_interrupted(state)
     else:
         state = {"identity": ident, "created": time.time(), "stage_runs": [], "status": "running", "resumed": False}
@@ -366,7 +381,7 @@ def main(argv=None):
             from cache_migration import import_caches
             if args.reuse_from.resolve() == out.resolve():
                 parser.error("Cache source and destination must differ")
-            import_caches(args.reuse_from, work, ident)
+            import_caches(args.reuse_from, work, ident, trust_legacy=args.trust_legacy_runtime_config)
         write_json(state_path, state)
     write_json(work / "options.json", {"target": target, "chapter_mode": chapter_mode, **output_options})
     if args.import_only:
@@ -375,13 +390,41 @@ def main(argv=None):
         summary(work, video, out, state)
         print("缓存检查完成，请查看 ->", work / "cache_import.json", flush=True)
         return
+    if args.prepare_only:
+        if valid_stage(work, 1, video, out):
+            if state.get("status") != "done":
+                state["status"] = "paused"
+                write_json(state_path, state)
+            print("预处理和转写已完成，跳过。", flush=True)
+            return
+        from preprocess_v4 import prepare
+        os.environ["FLASHRT_METRICS_PATH"] = str(work / "metrics.jsonl")
+        started = time.monotonic()
+        row = {"stage": "preprocess", "name": "视频预处理", "started_at": time.time(),
+               "ended_at": None, "seconds": None, "status": "running"}
+        state["stage_runs"].append(row)
+        state["status"] = "running"
+        write_json(state_path, state)
+        try:
+            prepare(video, work, ident["video_sha256"])
+            row["status"], state["status"] = "done", "paused"
+        except BaseException:
+            row["status"], state["status"] = "failed", "failed"
+            state["failed_stage"] = "preprocess"
+            raise
+        finally:
+            row.update(ended_at=time.time(), seconds=time.monotonic()-started)
+            write_json(state_path, state)
+            summary(work, video, out, state)
+        return
     for n in range(1, args.from_stage):
         if not valid_stage(work, n, video, out):
             raise ValueError(f"Stage {n} is incomplete; resume from that stage")
-    local_checks = envcheck.check_all(models=())
-    bad = [(n, m) for s, n, m in local_checks if s == "bad"]
-    if bad:
-        raise RuntimeError("Application checks failed: " + str(bad))
+    if not args.scheduled:
+        local_checks = envcheck.check_all(models=())
+        bad = [(n, m) for s, n, m in local_checks if s == "bad"]
+        if bad:
+            raise RuntimeError("Application checks failed: " + str(bad))
     state["status"], state["failed_stage"] = "running", None
     write_json(state_path, state)
     os.environ["FLASHRT_METRICS_PATH"] = str(work / "metrics.jsonl")
@@ -410,7 +453,11 @@ def main(argv=None):
                     if not valid_plan(work):
                         if args.chapter_phase == "describe":
                             raise ValueError("Chapter plan is incomplete; run the plan phase first")
-                        if not no_speech:
+                        cached_embedding = False
+                        if args.scheduled and not no_speech:
+                            from cache_v4 import verified_embedding
+                            cached_embedding = verified_embedding(work)
+                        if not no_speech and not cached_embedding:
                             check_models(("embedding",))
                         execute(cmd + ["plan"], "4-plan")
                         plan_hashes = hashes([work / "embeddings.json", work / "chapter_plan.json"])
