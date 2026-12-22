@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>Auto-Slice · 工作台</title>
+  <link rel="icon" href="/ui/assets/mark.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/ui/assets/app.css">
+  <script src="/ui/assets/app.js" defer></script>
+</head>
+<body>
+<svg class="sprite" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+  <symbol id="i-grid" viewBox="0 0 24 24"><rect x="3" y="3" width="8" height="8" rx="2"/><rect x="13" y="3" width="8" height="8" rx="2"/><rect x="3" y="13" width="8" height="8" rx="2"/><rect x="13" y="13" width="8" height="8" rx="2"/></symbol>
+  <symbol id="i-list" viewBox="0 0 24 24"><path d="M9 6h12M9 12h12M9 18h12M3 6h2M3 12h2M3 18h2"/></symbol>
+  <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></symbol>
+  <symbol id="i-chip" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="3"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 2v3m6-3v3M9 19v3m6-3v3M2 9h3m-3 6h3m14-6h3m-3 6h3"/></symbol>
+  <symbol id="i-settings" viewBox="0 0 24 24"><path d="M4 7h16M4 17h16"/><circle cx="9" cy="7" r="3" fill="currentColor" stroke="none"/><circle cx="15" cy="17" r="3" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-upload" viewBox="0 0 24 24"><path d="M12 16V4m-5 5 5-5 5 5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></symbol>
+  <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 3h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
+  <symbol id="i-film" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 4v16M17 4v16M3 9h4m-4 6h4m10-6h4m-4 6h4M7 12h10"/></symbol>
+  <symbol id="i-layers" viewBox="0 0 24 24"><path d="m12 3 9 5-9 5-9-5 9-5zm-9 9 9 5 9-5M3 16l9 5 9-5"/></symbol>
+  <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12 4 4L19 6"/></symbol>
+  <symbol id="i-arrow" viewBox="0 0 24 24"><path d="M4 12h15m-6-6 6 6-6 6"/></symbol>
+  <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m7 10 5 5 5-5"/></symbol>
+  <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 12 7-12 7z"/></symbol>
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path d="M6 3h8l5 5v13H6zM14 3v6h5M9 13h7m-7 4h7"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 17v3h16v-3"/></symbol>
+  <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 8a8 8 0 0 0-14-2L3 9m0-5v5h5m-4 7a8 8 0 0 0 14 2l3-3m0 5v-5h-5"/></symbol>
+  <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M5 3v18m7-18v18m7-18v18"/><path d="M2 8h6m1 8h6m1-9h6" stroke-width="3"/></symbol>
+  <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 3 8 3v6c0 5-3.5 8-8 10-4.5-2-8-5-8-10V6zM8 12l3 3 5-6"/></symbol>
+</svg>
+<div class="app-shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <img src="/ui/assets/mark.svg" width="40" height="40" alt="">
+      <div><strong>Auto-Slice</strong><span>视频切片工作台</span></div>
+    </div>
+    <div class="nav-label">工作空间</div>
+    <nav id="navigation" aria-label="主导航">
+      <button data-page="new" class="nav-item active"><svg class="icon"><use href="#i-grid"/></svg><span>新建任务</span></button>
+      <button data-page="queue" class="nav-item"><svg class="icon"><use href="#i-list"/></svg><span>任务队列</span></button>
+      <button data-page="history" class="nav-item"><svg class="icon"><use href="#i-clock"/></svg><span>任务历史</span></button>
+      <button data-page="models" class="nav-item"><svg class="icon"><use href="#i-chip"/></svg><span>模型管理</span></button>
+      <button data-page="settings" class="nav-item"><svg class="icon"><use href="#i-settings"/></svg><span>系统设置</span></button>
+    </nav>
+    <div class="sidebar-bottom">
+      <div class="local-label"><span class="status-dot"></span> 本地工作台</div>
+      <div class="sidebar-version">Auto-Slice V4.2</div>
+    </div>
+  </aside>
+  <div class="workspace">
+    <header class="topbar">
+      <div class="breadcrumb"><span>工作台</span><span class="crumb-sep">/</span><strong id="crumb">新建任务</strong></div>
+      <div class="top-actions"><span class="connection" id="connection"><span class="status-dot"></span><span>连接中</span></span><button id="logout" class="text-button" type="button">退出登录</button></div>
+    </header>
+    <main id="main" tabindex="-1"></main>
+  </div>
+</div>
+<dialog id="modal" aria-labelledby="modal-title">
+  <div class="dialog-head"><h2 id="modal-title"></h2><button class="icon-button" id="modal-close" type="button" aria-label="关闭"><svg class="icon"><use href="#i-x"/></svg></button></div>
+  <div id="modal-body" class="dialog-body"></div>
+  <div id="modal-actions" class="dialog-actions"></div>
+</dialog>
+<dialog id="login-dialog" aria-labelledby="login-title">
+  <form id="login-form">
+    <div class="dialog-head"><h2 id="login-title">登录工作台</h2></div>
+    <div class="dialog-body"><p class="muted">使用服务配置的 API Key 登录。密钥仅用于本次会话。</p>
+      <label class="field">API Key<input id="login-key" type="password" required autocomplete="current-password"></label>
+      <p id="login-error" class="error-text" role="alert"></p></div>
+    <div class="dialog-actions"><button class="primary" type="submit">登录</button></div>
+  </form>
+</dialog>
+<div id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

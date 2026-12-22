@@ -234,7 +234,10 @@ class ModelRegistry:
     def catalog(self):
         return [{"id": key, "role": entry["role"], "model_id": entry["model"]["model_id"],
                  "revision": entry["model"]["revision"], "default": key == entry["role"],
-                 "weights_pinned": bool(entry["pins"]), "parameters": entry["specs"]}
+                 "weights_pinned": bool(entry["pins"]), "parameters": entry["specs"],
+                 "weights_status": ("not_configured" if not entry["pins"] else "available"
+                                    if all(p.is_file() for p, _ in entry["pins"]) else "unavailable"),
+                 "serve_configured": True if "serve" in entry["model"]["argv"] else None}
                 for key, entry in self.entries.items()]
 
     def snapshot(self, request):

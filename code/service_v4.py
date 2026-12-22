@@ -9,8 +9,10 @@ os.environ["AUTOSLICE_V4_SERVICE"] = "1"
 import service
 import config
 from v4_runtime.service_api import install
+from v4_runtime.gui_api import install_gui
 
 install(service)
+install_gui(service)
 
 
 def main():

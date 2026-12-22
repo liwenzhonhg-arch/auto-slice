@@ -210,6 +210,7 @@ class Controller:
         self.deadline = 0
         self.role = None
         self.active_model = None
+        self.operation = None
         self.bindings = {}
         self.proc = None
         self.identity = None
@@ -259,6 +260,14 @@ class Controller:
         return usage
 
     def stop_model(self, reason):
+        previous = self.operation
+        self.operation = {"state": "unloading", "role": self.role, "started_at": time.time(), "reason": reason}
+        try:
+            return self._stop_model(reason)
+        finally:
+            self.operation = previous
+
+    def _stop_model(self, reason):
         if not self.identity:
             return
         ident, role = self.identity, self.role
@@ -406,6 +415,14 @@ class Controller:
             raise ManagerError(422, str(exc)) from exc
 
     def ensure(self, role, task=None):
+        previous = self.operation
+        self.operation = {"state": "checking", "role": role, "started_at": time.time(), "task": task}
+        try:
+            return self._ensure(role, task)
+        finally:
+            self.operation = previous
+
+    def _ensure(self, role, task=None):
         model = self.resolve_task_model(role, task)
         identity = (role, model["model_id"], model["revision"], model["launch_sha256"])
         active = self.active_model
@@ -421,8 +438,11 @@ class Controller:
                 self.last_external_check = time.monotonic()
             self.active_model = model
             return
+        self.operation = {"state": "switching" if self.identity else "loading", "role": role,
+                          "started_at": time.time(), "task": task}
         if self.identity:
             self.stop_model("switch" if active_identity != identity else "process_exited")
+        self.operation = {"state": "loading", "role": role, "started_at": time.time(), "task": task}
         self.check_external()
         start = time.monotonic()
         log = (self.root / (role + ".log")).open("ab", buffering=0)
@@ -625,6 +645,7 @@ class Controller:
             except OSError:
                 pass
         return {"role": self.role if running else None, "leased": self.owner is not None,
+                "operation": self.operation,
                 "active_model": self.active_model["public"] if running and self.active_model else None,
                 "model_process": {"pid": proc.pid if proc else None, "running": running,
                                   "state": ("ready" if self.ready_at else "starting") if running

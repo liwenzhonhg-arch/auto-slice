@@ -1,4 +1,8 @@
-# Auto-Slice V4
+# Auto-Slice V4.2
+
+V4.2 提供离线中文 Web 工作台。可上传或选择素材、配置各阶段模型、预览执行计划、查看队列和结果。工作台沿用 V4.1 的模型管理器和调度器。
+
+Linux 启动、容器网络、鉴权及桌面入口见 [Linux 工作台指南](docs/LINUX_GUI.md)。界面与 API 的实现见 [ARCHITECTURE.md](ARCHITECTURE.md)，验证范围见 [TEST_REPORT.md](TEST_REPORT.md)。K3 实机验收尚未完成。
 
 V4 在 V3 的处理算法上增加宿主机模型管理和批量调度。项目独立保存在新目录，原有版本、素材和历史结果无需改动。
 

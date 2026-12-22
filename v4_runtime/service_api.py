@@ -45,7 +45,7 @@ def resolve_request(model_config=None, model_preset=None, snapshot=None):
         raise manager_error(exc) from exc
 
 
-def resolve_items(service, body, require_batch=False):
+def resolve_items(service, body, require_batch=False, trusted_uploads=()):
     allowed = {"mode", "items", "model_config", "model_preset", "timestamps_only", "descriptions",
                "no_subtitles", "chapter_mode", "target", "name"}
     if not isinstance(body, dict) or set(body) - allowed:
@@ -84,7 +84,7 @@ def resolve_items(service, body, require_batch=False):
         if not isinstance(item.get("video_path"), str):
             raise HTTPException(422, "video_path is required")
         src = Path(item["video_path"]).expanduser().resolve()
-        if not any(src == root or root in src.parents for root in service.ALLOWED_INPUT_DIRS):
+        if src not in trusted_uploads and not any(src == root or root in src.parents for root in service.ALLOWED_INPUT_DIRS):
             raise HTTPException(403, "Input path is outside allowed_input_dirs")
         if not src.is_file():
             raise HTTPException(400, "Input file does not exist")

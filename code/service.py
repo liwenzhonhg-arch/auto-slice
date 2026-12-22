@@ -18,7 +18,7 @@ from urllib.parse import urlsplit
 from multipart_support import ensure_multipart_compat
 ensure_multipart_compat()
 
-from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel
 
@@ -75,12 +75,17 @@ def _keys():
     return ks
 
 
-def auth(authorization: Optional[str] = Header(None)):
+GUI_SESSION_AUTH = None
+
+
+def auth(request: Request, authorization: Optional[str] = Header(None)):
     ks = _keys()
     if not ks:
         if os.environ.get("SMARTSLICE_ALLOW_NO_AUTH") == "1":
             return
         raise HTTPException(503, "服务没有配置 API Key")
+    if GUI_SESSION_AUTH and GUI_SESSION_AUTH(request):
+        return
     tok = (authorization or "")[7:].strip() if (authorization or "").lower().startswith("bearer ") else ""
     if not any(hmac.compare_digest(tok, k) for k in ks):
         raise HTTPException(401, "API Key 不对或没有提供（请求头 Authorization: Bearer <Key>）")
@@ -532,7 +537,7 @@ def edit_chapter(jid: str, idx: int, body: ChapterEdit):
 def download(jid: str, path: str):
     base = ((jdir(jid) / "out") if load(jid)["kind"] == "batch" else _out(jid)).resolve()
     f = (base / path).resolve()
-    if base not in f.parents or not f.is_file() or "_中间文件" in f.parts:
+    if base not in f.parents or not f.is_file() or "_中间文件" in f.parts or any(p.startswith(".") for p in f.relative_to(base).parts):
         raise HTTPException(404, "文件不存在")
     return FileResponse(f, filename=f.name)
 
