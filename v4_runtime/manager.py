@@ -27,6 +27,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .model_registry import ModelRegistry
 from .processes import (external_processes, fingerprint, group_processes, group_usage,
                         member_identities, process_info, same_process, verified_members)
 
@@ -117,6 +118,8 @@ def read_config(path):
         raise ValueError("Manager token must contain at least 32 URL-safe characters")
     cfg["token"] = token
     cfg["external_process_names"] = cfg.get("external_process_names", ["flashcli"])
+    cfg["config_dir"] = path.parent
+    cfg["runtime_env"] = runtime_env
     return cfg
 
 
@@ -179,6 +182,7 @@ def probe_request(role, model):
 class Controller:
     def __init__(self, cfg):
         self.cfg = cfg
+        self.registry = ModelRegistry(cfg, cfg["config_dir"], cfg["runtime_env"])
         # Linux abstract sockets share the host network namespace and are
         # released automatically if the manager exits.
         self.singleton = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -205,10 +209,13 @@ class Controller:
         self.owner = None
         self.deadline = 0
         self.role = None
+        self.active_model = None
+        self.bindings = {}
         self.proc = None
         self.identity = None
         self.log_handle = None
         self.last_role = None
+        self.last_model = None
         self.stats = {}
         self.owned_path = self.root / "owned.json"
         self.pid_path = self.root / "manager.json"
@@ -291,6 +298,7 @@ class Controller:
         if self.log_handle:
             self.log_handle.close()
         self.proc = self.log_handle = self.identity = self.role = None
+        self.active_model = None
         self.ready_at = None
         self.owned_path.unlink(missing_ok=True)
         if self.owner and self.stats:
@@ -315,11 +323,12 @@ class Controller:
                 pass
 
     def model_key(self, role):
-        name = self.cfg["models"][role].get("api_key_env")
+        model = self.active_model or self.cfg["models"][role]
+        name = model.get("api_key_env")
         return os.environ.get(name) if name else None
 
     def ready(self, role, task):
-        model = self.cfg["models"][role]
+        model = self.active_model
         for path in (("/v1/models", "/v1/audio/spec") if role == "asr" else ("/v1/models",)):
             try:
                 self.stats["http_requests"] += 1
@@ -341,7 +350,7 @@ class Controller:
         return False
 
     def confirm_inference(self, role, task, deadline):
-        model = self.cfg["models"][role]
+        model = self.active_model
         path, body, content_type = probe_request(role, model)
         self.stats["http_requests"] += 1
         self.stats["readiness_probes"] += 1
@@ -388,8 +397,21 @@ class Controller:
                 ts["readiness_inference_seconds"] += elapsed
             self.event("readiness_inference", task, role=role, seconds=elapsed)
 
+    def resolve_task_model(self, role, task):
+        snapshot = self.bindings.get(task)
+        choice = snapshot["models"][role] if snapshot else None
+        try:
+            return self.registry.resolve(role, choice, verify=True)
+        except ValueError as exc:
+            raise ManagerError(422, str(exc)) from exc
+
     def ensure(self, role, task=None):
-        if self.role == role and self.proc and self.proc.poll() is None:
+        model = self.resolve_task_model(role, task)
+        identity = (role, model["model_id"], model["revision"], model["launch_sha256"])
+        active = self.active_model
+        active_identity = ((self.role, active["model_id"], active["revision"], active["launch_sha256"])
+                           if active else None)
+        if active_identity == identity and self.proc and self.proc.poll() is None:
             if time.monotonic() - self.last_external_check > 2:
                 try:
                     self.check_external(self.proc.pid, self.role)
@@ -397,11 +419,11 @@ class Controller:
                     self.stop_model("external_resource_detected")
                     raise
                 self.last_external_check = time.monotonic()
+            self.active_model = model
             return
         if self.identity:
-            self.stop_model("switch" if self.role != role else "process_exited")
+            self.stop_model("switch" if active_identity != identity else "process_exited")
         self.check_external()
-        model = self.cfg["models"][role]
         start = time.monotonic()
         log = (self.root / (role + ".log")).open("ab", buffering=0)
         try:
@@ -413,7 +435,7 @@ class Controller:
             log.close()
             self.event("load_failed", task, role=role, reason=type(exc).__name__)
             raise ManagerError(503, f"Cannot start {role}: {type(exc).__name__}") from exc
-        self.proc, self.log_handle, self.role = proc, log, role
+        self.proc, self.log_handle, self.role, self.active_model = proc, log, role, model
         try:
             self.identity = fingerprint(proc.pid)
             atomic_json(self.owned_path, {"role": role, "identity": self.identity})
@@ -433,10 +455,12 @@ class Controller:
                         ts["load_seconds"] += elapsed
                     self.sample()
                     self.last_external_check = time.monotonic()
-                    if self.last_role and self.last_role != role:
+                    if self.last_model and self.last_model != identity:
                         self.stats["switches"] += 1
                     self.last_role = role
-                    self.event("load", task, role=role, seconds=elapsed, usage=group_usage(proc.pid))
+                    self.last_model = identity
+                    self.event("load", task, role=role, model_id=model["model_id"],
+                               launch_sha256=model["launch_sha256"], seconds=elapsed, usage=group_usage(proc.pid))
                     return
                 time.sleep(.1)
             raise ManagerError(503, f"{role} did not become ready before the startup timeout")
@@ -447,7 +471,7 @@ class Controller:
                 # The child exited before its identity could be recorded.
                 proc.poll()
                 log.close()
-                self.proc = self.log_handle = self.role = None
+                self.proc = self.log_handle = self.role = self.active_model = None
             self.event("load_failed", task, role=role, reason=type(exc).__name__)
             if isinstance(exc, ManagerError):
                 raise
@@ -457,7 +481,8 @@ class Controller:
         if self.owner and time.monotonic() >= self.deadline:
             self.stop_model("lease_expired")
             self.event("lease_expired")
-            self.owner = self.last_role = None
+            self.owner = self.last_role = self.last_model = None
+            self.bindings.clear()
             self.stats = {}
 
     def require_owner(self, session):
@@ -476,7 +501,7 @@ class Controller:
             if self.owner and self.owner != session:
                 raise ManagerError(409, "Model lease is held by another task")
             if not self.owner:
-                self.owner, self.last_role = session, None
+                self.owner, self.last_role, self.last_model = session, None, None
                 self.stats = {"loads": 0, "switches": 0, "load_seconds": 0.0, "unload_seconds": 0.0,
                               "inference_seconds": 0.0, "http_requests": 0, "input_tokens": None,
                               "output_tokens": None, "peak_model_rss_bytes": None,
@@ -496,6 +521,22 @@ class Controller:
             self.touch()
             return {"role": role}
 
+    def validate(self, request):
+        try:
+            return self.registry.snapshot(request)
+        except (ValueError, TypeError) as exc:
+            raise ManagerError(422, str(exc)) from exc
+
+    def bind(self, session, task, request):
+        with self.lock:
+            self.require_owner(session)
+            snapshot = self.validate(request)
+            if task in self.bindings and self.bindings[task] != snapshot:
+                raise ManagerError(409, "Task model snapshot is already bound")
+            self.bindings[task] = snapshot
+            self.touch()
+            return snapshot
+
     def renew(self, session):
         with self.lock:
             self.require_owner(session)
@@ -508,7 +549,8 @@ class Controller:
             self.stop_model("lease_released")
             self.event("lease_released")
             result = dict(self.stats)
-            self.owner = self.last_role = None
+            self.owner = self.last_role = self.last_model = None
+            self.bindings.clear()
             self.stats = {}
             return result
 
@@ -519,7 +561,7 @@ class Controller:
             self.touch()
             started = time.monotonic()
             try:
-                status, data, ctype = upstream(self.cfg["models"][role]["base_url"] + path, method,
+                status, data, ctype = upstream(self.active_model["base_url"] + path, method,
                                                body if method == "POST" else None, content_type,
                                                self.cfg["request_timeout"], self.model_key(role))
             except (OSError, ValueError, urllib.error.URLError) as exc:
@@ -583,15 +625,16 @@ class Controller:
             except OSError:
                 pass
         return {"role": self.role if running else None, "leased": self.owner is not None,
+                "active_model": self.active_model["public"] if running and self.active_model else None,
                 "model_process": {"pid": proc.pid if proc else None, "running": running,
                                   "state": ("ready" if self.ready_at else "starting") if running
                                            else ("exited" if proc else "stopped"),
                                   "ready_last_confirmed_at": self.ready_at if running else None},
                 "external_processes": external,
                 "external_listeners": listeners,
-                "models": {r: {"model_id": m["model_id"], "revision": m["revision"],
-                               "launch_sha256": m["launch_sha256"]}
-                           for r, m in self.cfg["models"].items()},
+                "models": {r: {k: v for k, v in self.registry.resolve(r)["public"].items()
+                               if k in ("model_id", "revision", "launch_sha256")}
+                           for r in ROLES},
                 "timeouts": {k: self.cfg[k] for k in ("startup_timeout", "stop_timeout", "kill_timeout",
                                                     "request_timeout", "drain_seconds")},
                 "usage": group_usage(proc.pid) if proc else None}
@@ -645,6 +688,20 @@ class Handler(BaseHTTPRequestHandler):
             raise ManagerError(401, "Invalid manager credentials")
         return parts[1], parts[2] if len(parts) == 3 else None
 
+    def read_json(self):
+        if self.headers.get("Transfer-Encoding") or not self.headers.get("Content-Type", "").startswith("application/json"):
+            raise ManagerError(415, "A JSON request is required")
+        try:
+            length = int(self.headers.get("Content-Length", "-1"))
+            if not 0 < length <= 65536:
+                raise ManagerError(413, "Invalid JSON request size")
+            body = self.rfile.read(length)
+            if len(body) != length:
+                raise ValueError("Incomplete JSON request")
+            return json.loads(body)
+        except (ValueError, UnicodeError) as exc:
+            raise ManagerError(400, "Invalid JSON request") from exc
+
     def handle_request(self):
         try:
             session, task = self.authenticate()
@@ -654,6 +711,14 @@ class Handler(BaseHTTPRequestHandler):
             control = self.server.controller
             if self.command == "GET" and path == "/v1/status":
                 return self.reply(200, control.status())
+            if self.command == "GET" and path == "/v1/registry":
+                return self.reply(200, {"models": control.registry.catalog()})
+            if self.command == "POST" and path == "/v1/models/validate":
+                return self.reply(200, control.validate(self.read_json()))
+            if self.command == "POST" and path == "/v1/tasks/bind":
+                if not task:
+                    raise ManagerError(400, "A task identity is required")
+                return self.reply(200, control.bind(session, task, self.read_json()))
             if self.command == "POST" and path in ("/v1/lease/acquire", "/v1/lease/renew", "/v1/lease/release"):
                 action = path.rsplit("/", 1)[1]
                 return self.reply(200, getattr(control, action)(session))

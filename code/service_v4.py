@@ -8,6 +8,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 os.environ["AUTOSLICE_V4_SERVICE"] = "1"
 import service
 import config
+from v4_runtime.service_api import install
+
+install(service)
 
 
 def main():

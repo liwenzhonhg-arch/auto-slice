@@ -1,4 +1,5 @@
 """Linux integration tests using exclusive, simulated model processes."""
+import hashlib
 import json
 import os
 import shutil
@@ -54,15 +55,21 @@ class V4Integration(unittest.TestCase):
         self.ports = {r: free_port() for r in ("asr", "llm", "embedding")}
         self.url = f"http://127.0.0.1:{self.port}"
         self.cfg = self.root / "manager.json"
+        weights = {}
+        for role in self.ports:
+            path = self.root / (role + ".weights")
+            path.write_bytes((role + " weights").encode())
+            weights[role] = {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
         self.config = {
             "listen_host": "127.0.0.1", "listen_port": self.port, "token_file": str(self.token),
             "state_dir": str(self.root / "state"), "startup_timeout": 4, "stop_timeout": .5,
             "kill_timeout": 1, "request_timeout": 8, "drain_seconds": .1, "lease_seconds": 5,
             "external_process_names": ["flashcli"],
             "models": {r: {"base_url": f"http://127.0.0.1:{self.ports[r]}", "model_id": "mock-" + r,
-                "revision": "test-revision-" + r, "argv": [sys.executable, str(ROOT / "tests" / "fake_model.py"),
+                "revision": "test-revision-" + r, "weights": [weights[r]],
+                "argv": [sys.executable, str(ROOT / "tests" / "fake_model.py"),
                 "--role", r, "--port", str(self.ports[r]), "--events", str(self.events),
-                "--lock", str(self.root / "resource.lock")]} for r in self.ports}}
+                "--lock", str(self.root / "resource.lock"), "--weights", weights[r]["path"]]} for r in self.ports}}
         self.proc = None
         self.log = (self.root / "manager.log").open("w+")
         self.env = dict(os.environ, AUTOSLICE_MANAGER_TOKEN=TOKEN, PYTHONDONTWRITEBYTECODE="1")

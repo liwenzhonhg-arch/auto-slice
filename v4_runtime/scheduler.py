@@ -8,10 +8,13 @@ import subprocess
 import sys
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
 
 from .client import ManagerClient, ManagerClientError
+from .plans import (PHASES, PresetStore, execution_key, model_for_phase, phase_order, phase_snapshot,
+                    preview_plan, read_document, resolve_document, verify_task_weights)
 from .processes import (fingerprint, group_processes, group_usage, member_identities,
                         process_info, same_process, verified_members)
 
@@ -20,7 +23,6 @@ sys.path.insert(0, str(ROOT / "code"))
 from state import digest_data, write_json
 from source_identity import check_snapshot, file_snapshot
 
-PHASES = ("prepare", "asr", "correction", "plan", "describe", "titles", "export")
 STOP = threading.Event()
 
 
@@ -151,12 +153,53 @@ def configure_models(client, info):
     return int(timeout)
 
 
-def normalize(source, explicit_out, args, run, config):
+@contextmanager
+def task_models(config, snapshot, phase=None):
+    prior = dict(config._cfg)
+    def apply(model):
+        role = model["role"]
+        config._cfg[role + "_model"] = model["model_id"]
+        config._cfg[role + "_bundle"] = model["revision"]
+        config._cfg[role + "_launch_sha256"] = model["launch_sha256"]
+        config._cfg.update(model.get("application_parameters", {}))
+    try:
+        for model in snapshot["models"].values():
+            apply(model)
+        if config._cfg["llm_max_tokens"] >= config._cfg["llm_context_limit"]:
+            raise ValueError("LLM max tokens must be below its context limit")
+        if config._cfg["asr_max_segment"] < config._cfg["asr_min_segment"]:
+            raise ValueError("Invalid ASR segment limits")
+        for model in snapshot.get("stages", {}).values():
+            values = dict(config._cfg, **model.get("application_parameters", {}))
+            if values["llm_max_tokens"] >= values["llm_context_limit"]:
+                raise ValueError("Invalid stage LLM context limit")
+            if values["asr_max_segment"] < values["asr_min_segment"]:
+                raise ValueError("Invalid stage ASR segment limits")
+        if phase:
+            model = model_for_phase(snapshot, phase)
+            if model:
+                apply(model)
+        yield
+    finally:
+        config._cfg.clear()
+        config._cfg.update(prior)
+
+
+def normalize(source, explicit_out, args, run, config, default_snapshot, resolve_models):
     job = {}
     source = Path(source).expanduser().resolve()
     if source.suffix.lower() == ".json" and source.is_file():
         job = read(source)
         source = Path(job["video"]).expanduser().resolve()
+    if "model_config" in job and "model_snapshot" in job:
+        raise ValueError("Specify model_config or model_snapshot, not both")
+    explicit_models = bool("model_config" in job or "model_snapshot" in job or args.model_config or args.preset)
+    if "model_config" in job:
+        snapshot_models = resolve_models(job["model_config"])
+    elif "model_snapshot" in job:
+        snapshot_models = resolve_models(job["model_snapshot"])
+    else:
+        snapshot_models = default_snapshot
     if not source.is_file():
         raise ValueError("Input file does not exist")
     target = run.resolve_target(job, args.target_min, args.target_max, args.semantic_only)
@@ -172,18 +215,23 @@ def normalize(source, explicit_out, args, run, config):
                "descriptions": bool(args.descriptions or job.get("descriptions")),
                "subtitles": not (args.no_subtitles or job.get("no_subtitles", False)),
                "source_name": job.get("source_name") or source.name, "source_id": job.get("source_id") or None}
+    verify_task_weights(snapshot_models, options, config._cfg["correction_mode"])
     out = explicit_out or job.get("out")
     out = Path(out).expanduser().resolve() if out else None
-    identity = run.identity(source, target, mode, options)
+    with task_models(config, snapshot_models):
+        identity = run.identity(source, target, mode, options, model_snapshot=snapshot_models)
     check_snapshot(source, snapshot)
-    tid = digest_data({"source": str(source), "identity": identity, "output": str(out) if out else None})[:20]
+    task_identity = {"source": str(source), "identity": identity, "output": str(out) if out else None}
+    if explicit_models:
+        task_identity["model_snapshot"] = snapshot_models
+    tid = digest_data(task_identity)[:20]
     return {"id": tid, "source": str(source), "out": str(out) if out else None,
             "source_snapshot": snapshot, "video_sha256": identity["video_sha256"],
             "media_type": detected,
             "identity_sha256": digest_data(identity), "target": target, "chapter_mode": mode,
             "timestamps_only": options["timestamps_only"], "descriptions": options["descriptions"],
             "no_subtitles": not options["subtitles"], "source_name": options["source_name"],
-            "source_id": options["source_id"]}
+            "source_id": options["source_id"], "model_snapshot": snapshot_models}
 
 
 def job_file(task, meta):
@@ -193,7 +241,8 @@ def job_file(task, meta):
                       "media_type": task["media_type"],
                       "chapter_mode": task["chapter_mode"], "timestamps_only": task["timestamps_only"],
                       "descriptions": task["descriptions"], "no_subtitles": task["no_subtitles"],
-                      "source_name": task["source_name"], "source_id": task["source_id"]})
+                      "source_name": task["source_name"], "source_id": task["source_id"],
+                      "model_snapshot": task["model_snapshot"]})
     return path
 
 
@@ -238,6 +287,49 @@ def needed_role(task, phase, run, config):
             if not (out / stem / (stem + "_标题.txt")).exists():
                 return "llm"
     return None
+
+
+def preview_decision(task, phase, run, config):
+    work, out, source = work_dir(task), Path(task["out"]), Path(task["source"])
+    try:
+        state = read(work / "job_state.json")
+        same = digest_data(state["identity"]) == task["identity_sha256"]
+    except (OSError, ValueError, KeyError):
+        same = False
+    def valid(n):
+        return same and run.valid_stage(work, n, source, out)
+    if phase == "prepare":
+        return "cached" if valid(1) else "local"
+    if phase == "asr":
+        return "cached" if valid(1) else "model"
+    if phase == "correction":
+        if valid(3):
+            return "cached"
+        if config._cfg["correction_mode"] == "off":
+            return "local"
+        return "model"
+    if phase == "plan":
+        if same and run.valid_plan(work):
+            return "cached"
+        if same:
+            from cache_v4 import verified_embedding
+            if verified_embedding(work, rekey=False):
+                return "local"
+        return "model"
+    if phase == "describe":
+        if valid(4):
+            return "cached"
+        return "model" if not task["timestamps_only"] or task["descriptions"] else "local"
+    if phase == "titles":
+        if task["timestamps_only"]:
+            return "local"
+        if same and (work / "chapters.json").is_file():
+            try:
+                return "cached" if needed_role(task, phase, run, config) is None else "model"
+            except (OSError, ValueError, KeyError):
+                pass
+        return "model"
+    return "cached" if valid(5) else "local"
 
 
 def command_for(phase, jf, task):
@@ -375,6 +467,8 @@ class Scheduler:
         self.tasks = {}
         self.sessions = []
         self.leased = False
+        self.bound = set()
+        self.scope_tasks = {}
 
     def save(self, task):
         write_json(task_path(self.meta, task["id"]), task)
@@ -391,6 +485,9 @@ class Scheduler:
             task["source_snapshot"] = spec["source_snapshot"]
             task["video_sha256"] = spec["video_sha256"]
             task["media_type"] = spec["media_type"]
+            if task.get("model_snapshot", spec["model_snapshot"]) != spec["model_snapshot"]:
+                raise ValueError("Stored model snapshot does not match")
+            task["model_snapshot"] = spec["model_snapshot"]
         else:
             task = dict(spec, status="pending", phase_runs=[], retries=0, created_at=time.time())
         retry = task["id"] in self.args.retry
@@ -398,7 +495,8 @@ class Scheduler:
             self.tasks[task["id"]] = task
             self.save(task)
             return None
-        if retry or (self.args.retry_failed and task["status"] == "failed"):
+        if (retry or self.args.retry_failed and task["status"] == "failed"
+                or self.args.retry_cancelled and task["status"] == "cancelled"):
             if task["status"] in ("failed", "cancelled", "running"):
                 task["retries"] += 1
                 task["status"] = "pending"
@@ -429,7 +527,8 @@ class Scheduler:
             try:
                 result = self.client.release()
                 self.sessions.append(result)
-                for tid, stats in result.get("by_task", {}).items():
+                for scope, stats in result.get("by_task", {}).items():
+                    tid = self.scope_tasks.get(scope, scope)
                     if tid in self.tasks:
                         task = self.tasks[tid]
                         total = task.setdefault("model_stats", {})
@@ -439,10 +538,21 @@ class Scheduler:
                         self.save(task)
             finally:
                 self.leased = False
+                self.bound.clear()
+                self.scope_tasks.clear()
+
+    def progress(self, task, phase, model=None):
+        task["current_phase"] = phase
+        task["current_model"] = model
+        done = {r["phase"] for r in task["phase_runs"] if r.get("status") == "done"}
+        task["phase_progress"] = {"completed": len(done), "total": len(PHASES)}
+        self.save(task)
+        print("V4_PROGRESS " + json.dumps({"task_id": task["id"], "phase": phase, "model": model,
+              "status": "running", **task["phase_progress"]}, ensure_ascii=False), flush=True)
 
     def phase(self, tasks, phase):
         activation_errors = {}
-        for task in tasks:
+        for task in phase_order(tasks, phase):
             if task["status"] not in ("pending", "running"):
                 continue
             if self.cancelled(task):
@@ -456,22 +566,36 @@ class Scheduler:
             self.save(task)
             start = time.monotonic()
             try:
-                role = needed_role(task, phase, self.run, self.config)
+                snapshot = task["model_snapshot"]
+                with task_models(self.config, snapshot, phase):
+                    role = needed_role(task, phase, self.run, self.config)
+                stage_model = model_for_phase(snapshot, phase)
+                model = stage_model if role else None
+                scope = digest_data({"task": tid, "phase": phase})[:20] if snapshot.get("stages") else tid
+                self.scope_tasks[scope] = tid
+                self.progress(task, phase, model)
                 if role:
                     self.lease()
-                    if role in activation_errors:
-                        raise RuntimeError(activation_errors[role])
+                if self.leased and scope not in self.bound:
+                    self.client.bind(scope, phase_snapshot(snapshot, phase))
+                    self.bound.add(scope)
+                if role:
+                    key = execution_key(model)
+                    if key in activation_errors:
+                        raise RuntimeError(activation_errors[key])
                     try:
                         activation_start = time.monotonic()
                         activation_timeout = sum(self.info["timeouts"][k] for k in
                                                  ("startup_timeout", "drain_seconds", "stop_timeout", "kill_timeout")) + 20
-                        self.client.activate(role, tid, activation_timeout)
+                        self.client.activate(role, scope, activation_timeout)
                         row["activation_seconds"] = time.monotonic() - activation_start
+                        row["model"] = model
                     except ManagerClientError as exc:
-                        activation_errors[role] = str(exc)
+                        activation_errors[key] = str(exc)
                         raise
                 jf = job_file(task, self.meta)
-                env = self.client.environment(self.info["models"], tid, self.timeout)
+                env = self.client.environment(snapshot["models"], scope, self.timeout,
+                                              stage_model if snapshot.get("stages") else None)
                 env.update(PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
                 if phase == "titles":
                     env.update(FLASHRT_METRICS_PATH=str(work_dir(task) / "metrics.jsonl"), FLASHRT_STAGE="5")
@@ -498,7 +622,14 @@ class Scheduler:
             finally:
                 row["ended_at"] = time.time()
                 row["wall_seconds"] = time.monotonic() - start
+                task["current_model"] = None
+                if task["status"] in ("completed", "failed", "cancelled"):
+                    task["current_phase"] = None
+                done = {r["phase"] for r in task["phase_runs"] if r.get("status") == "done"}
+                task["phase_progress"] = {"completed": len(done), "total": len(PHASES)}
                 self.save(task)
+                print("V4_PROGRESS " + json.dumps({"task_id": tid, "phase": phase, "model": None,
+                      "status": task["status"], **task["phase_progress"]}, ensure_ascii=False), flush=True)
                 out = Path(task["out"])
                 if (work_dir(task) / "job_state.json").is_file():
                     write_json(out / "task_metrics_v4.json", self.task_metrics(task))
@@ -529,6 +660,8 @@ class Scheduler:
                 except (OSError, ValueError, TypeError):
                     pass
         return {"task_id": task["id"], "status": task["status"], "retries": task["retries"],
+                "model_snapshot": task.get("model_snapshot"), "current_phase": task.get("current_phase"),
+                "current_model": task.get("current_model"), "phase_progress": task.get("phase_progress"),
                 "phase_runs": rows, "active_seconds": sum((r.get("wall_seconds", r.get("seconds")) or 0) for r in rows),
                 "wall_since_first_start_seconds": end-first if first is not None else None,
                 "model": task.get("model_stats"), "v3_metrics": legacy,
@@ -574,6 +707,20 @@ def run_command(args):
     timeout = configure_models(client, info)
     import config
     import run
+    resolved = {}
+
+    def resolve_models(document):
+        key = json.dumps(document, sort_keys=True, ensure_ascii=False, allow_nan=False)
+        if key not in resolved:
+            resolved[key] = resolve_document(client, document)
+        return resolved[key]
+
+    if args.model_config:
+        default_snapshot = resolve_models(read_document(args.model_config))
+    elif args.preset:
+        default_snapshot = resolve_models(PresetStore().load(args.preset))
+    else:
+        default_snapshot = client.validate()
     checks = run.envcheck.check_all(models=())
     bad = [(name, message) for status, name, message in checks if status == "bad"]
     if bad:
@@ -593,19 +740,61 @@ def run_command(args):
         inputs = [(source, explicit)]
     else:
         out_root = Path(args.out_root).expanduser().resolve()
-        inputs = [(Path(p), None) for p in args.inputs]
+        paths = list(args.inputs)
+        if args.manifest:
+            manifest = Path(args.manifest).expanduser().resolve()
+            entries = read(manifest)
+            if not isinstance(entries, list) or any(not isinstance(p, str) or not p for p in entries):
+                raise ValueError("Batch manifest must be a JSON array of input paths")
+            paths.extend(str(manifest.parent / p) if not Path(p).is_absolute() else p for p in entries)
+        if not paths:
+            raise ValueError("Provide batch inputs or a manifest")
+        inputs = [(Path(p), None) for p in paths]
+
+    def make_spec(source, output):
+        spec = normalize(source, output, args, run, config, default_snapshot, resolve_models)
+        if spec["out"] is None:
+            spec["out"] = str(out_root / (safe_stem(Path(spec["source"])) + "-" + spec["id"]))
+        out = Path(spec["out"])
+        state = work_dir(spec) / "job_state.json"
+        if state.is_file():
+            if digest_data(read(state)["identity"]) != spec["identity_sha256"]:
+                raise ValueError("Output belongs to a different task configuration; choose a new output directory")
+        elif out.exists() and any(out.iterdir()):
+            raise ValueError("Output is not empty and has no verified job state")
+        if args.command == "single" and args.reuse_from:
+            spec["reuse_from"] = str(Path(args.reuse_from).expanduser().resolve())
+            spec["trust_legacy_runtime_config"] = args.trust_legacy_runtime_config
+        return spec
+
+    def make_plan(specs):
+        def decision(task, phase):
+            with task_models(config, task["model_snapshot"], phase):
+                return preview_decision(task, phase, run, config)
+        return preview_plan(specs, args.command, decision)
+
+    if args.plan:
+        specs, errors = [], []
+        for source, output in inputs:
+            try:
+                spec = make_spec(source, output)
+                if all(t["id"] != spec["id"] for t in specs):
+                    specs.append(spec)
+            except (OSError, ValueError, RuntimeError, KeyError) as exc:
+                errors.append({"source": str(source), "error": str(exc)})
+        plan = make_plan(specs)
+        if errors:
+            plan["errors"] = errors
+        print(json.dumps(plan, ensure_ascii=False, indent=2, allow_nan=False))
+        return 1 if errors else 0
+
     meta = out_root / ".auto-slice-v4"
     with DirectoryLock(meta / "scheduler.lock") as root_lock:
         scheduler = Scheduler(meta, client, info, timeout, run, config, args, root_lock)
         ordered, selected = [], []
         for source, output in inputs:
             try:
-                spec = normalize(source, output, args, run, config)
-                if spec["out"] is None:
-                    spec["out"] = str(out_root / (safe_stem(Path(spec["source"])) + "-" + spec["id"]))
-                if args.command == "single" and args.reuse_from:
-                    spec["reuse_from"] = str(Path(args.reuse_from).expanduser().resolve())
-                    spec["trust_legacy_runtime_config"] = args.trust_legacy_runtime_config
+                spec = make_spec(source, output)
                 if spec["id"] in ordered:
                     continue
                 ordered.append(spec["id"])
@@ -625,6 +814,8 @@ def run_command(args):
             raise ValueError("A requested retry ID is not present in these inputs")
         batch_id = digest_data({"mode": args.command, "tasks": ordered})[:20]
         scheduler.batch_id, scheduler.ordered, scheduler.started = batch_id, ordered, started
+        write_json(meta / "plans" / (batch_id + ".json"),
+                   make_plan([scheduler.tasks[t] for t in ordered if scheduler.tasks[t].get("model_snapshot")]))
         scheduler.report(batch_id, ordered, started, final=False)
         print("Batch ID:", batch_id, flush=True)
         try:
@@ -689,10 +880,15 @@ def main(argv=None):
             p.add_argument("--trust-legacy-runtime-config", action="store_true",
                            help="Confirm legacy model launch settings match the current host configuration")
         else:
-            p.add_argument("inputs", nargs="+")
+            p.add_argument("inputs", nargs="*")
+            p.add_argument("--manifest", help="JSON array of media or job paths, relative to the manifest")
             p.add_argument("--out-root", required=True)
         p.add_argument("--manager-url", default=os.environ.get("AUTOSLICE_MANAGER_URL", "http://127.0.0.1:8799"))
         p.add_argument("--token-file")
+        models = p.add_mutually_exclusive_group()
+        models.add_argument("--model-config", help="Task model selection or pinned snapshot JSON")
+        models.add_argument("--preset", help="Use a saved model preset")
+        p.add_argument("--plan", action="store_true", help="Preview the execution plan without starting models")
         p.add_argument("--lease-wait", type=float, default=300)
         p.add_argument("--chapter-mode", choices=("balanced", "strict", "semantic"))
         p.add_argument("--target-min", type=float)
@@ -702,6 +898,7 @@ def main(argv=None):
         p.add_argument("--descriptions", action="store_true")
         p.add_argument("--no-subtitles", action="store_true")
         p.add_argument("--retry-failed", action="store_true")
+        p.add_argument("--retry-cancelled", action="store_true")
         p.add_argument("--retry", action="append", default=[], type=valid_id)
     p = sub.add_parser("status")
     p.add_argument("--out-root", required=True)

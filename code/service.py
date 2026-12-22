@@ -148,6 +148,9 @@ def new_job(kind, name, params, parent=None):
 def public(job):
     d = {k: v for k, v in job.items() if k not in ("params",)}
     d["params"] = {k: v for k, v in job["params"].items() if k not in ("video",)}
+    if job["kind"] == "batch":
+        d["params"]["items"] = [{"source_name": item["source_name"], "model_snapshot": item["model_snapshot"]}
+                                for item in job["params"]["items"]]
     return d
 
 
@@ -172,6 +175,21 @@ def _run_cmd(jid, cmd, on_line):
         log.close()
 
 
+def _v4_progress(jid, line, progress, total_tasks):
+    if not line.startswith("V4_PROGRESS "):
+        return False
+    try:
+        event = json.loads(line.removeprefix("V4_PROGRESS "))
+        progress[event["task_id"]] = event["completed"]
+        percent = min(99, int(100 * sum(progress.values()) / max(1, total_tasks * event["total"])))
+        update(jid, step=event["phase"], progress=percent, current_task=event["task_id"],
+               current_model=event["model"], stage_progress={"completed": event["completed"], "total": event["total"]},
+               message=f"{event['phase']} {event['completed']}/{event['total']}")
+    except (KeyError, ValueError, TypeError):
+        pass
+    return True
+
+
 def _do_slice(job):
     jid, pr = job["id"], job["params"]
     out = JOBS / jid / "out"
@@ -181,9 +199,16 @@ def _do_slice(job):
                               "timestamps_only": pr.get("timestamps_only", False),
                               "descriptions": pr.get("descriptions", False),
                               "no_subtitles": pr.get("no_subtitles", False),
-                              "chapter_mode": pr.get("chapter_mode")}, ensure_ascii=False), encoding="utf-8")
+                              "chapter_mode": pr.get("chapter_mode"),
+                              **({"model_snapshot": pr["model_snapshot"]} if "model_snapshot" in pr else {})},
+                             ensure_ascii=False), encoding="utf-8")
+    progress = {}
+    v4 = os.environ.get("AUTOSLICE_V4_SERVICE") == "1"
 
     def on_line(line):
+        if v4:
+            _v4_progress(jid, line, progress, 1)
+            return
         m = re.match(r"=== (\d)/5 ", line)
         if m:
             n = int(m.group(1))
@@ -198,13 +223,31 @@ def _do_slice(job):
         if m:
             update(jid, progress=int(40 * int(m.group(1)) / max(int(m.group(2)), 1)))
 
-    command = ([sys.executable, str(HERE / "run_v4.py"), "single", str(jf)]
-               if os.environ.get("AUTOSLICE_V4_SERVICE") == "1"
+    command = ([sys.executable, str(HERE / "run_v4.py"), "single", str(jf), "--retry-failed", "--retry-cancelled"]
+               if v4
                else [sys.executable, str(HERE / "run.py"), str(jf)])
     rc = _run_cmd(jid, command, on_line)
     if rc == 0 and (out / "timestamps.json").is_file():
         update(jid, text_ready=True)
     return rc
+
+
+def _do_batch(job):
+    from v4_runtime.service_api import write_manifest
+    jid, pr = job["id"], job["params"]
+    root = JOBS / jid
+    _, manifest = write_manifest(root / "inputs", pr["items"], pr["options"])
+    progress = {}
+    def on_line(line):
+        _v4_progress(jid, line, progress, len(pr["items"]))
+    command = [sys.executable, str(HERE / "run_v4.py"), "batch", "--manifest", str(manifest),
+               "--out-root", str(root / "out")]
+    if pr.get("retry_task_ids"):
+        for tid in pr["retry_task_ids"]:
+            command += ["--retry", tid]
+    else:
+        command += ["--retry-failed", "--retry-cancelled"]
+    return _run_cmd(jid, command, on_line)
 
 
 def _do_vertical(job):
@@ -238,7 +281,8 @@ def worker():
             if jid in _cancel or job["status"] == "cancelled":
                 continue
             update(jid, status="running", message="开始处理", error="")
-            rc = _do_slice(job) if job["kind"] == "slice" else _do_vertical(job)
+            rc = (_do_slice(job) if job["kind"] == "slice" else
+                  _do_batch(job) if job["kind"] == "batch" else _do_vertical(job))
             if _stopping.is_set():
                 update(jid, status="queued", message="服务停止，等待恢复")
             elif jid in _cancel:
@@ -298,19 +342,27 @@ async def create_job(file: Optional[UploadFile] = File(None, description="视频
                      target: Optional[str] = Form(None, description='每段目标时长，如 "120-210"（秒，默认 2~3.5 分钟）；"none" 按话题自然分'),
                      name: Optional[str] = Form(None, description="任务名（可选）"),
                      timestamps_only: bool = Form(False), descriptions: bool = Form(False),
-                     no_subtitles: bool = Form(False), chapter_mode: Optional[str] = Form(None)):
+                     no_subtitles: bool = Form(False), chapter_mode: Optional[str] = Form(None),
+                     model_config_json: Optional[str] = Form(None, alias="model_config"), model_preset: Optional[str] = Form(None)):
     if chapter_mode not in (None, "balanced", "strict", "semantic"):
         raise HTTPException(400, "invalid chapter_mode")
     if sum(x is not None for x in (file, video_path, video_url)) != 1:
         raise HTTPException(400, "file / video_path / video_url 三选一")
     if video_url is not None and not _valid_video_url(video_url):
         raise HTTPException(400, "video_url 只支持无内嵌凭据的 http / https 地址")
+    snapshot = None
+    if os.environ.get("AUTOSLICE_V4_SERVICE") == "1":
+        from v4_runtime.service_api import resolve_request
+        snapshot = await asyncio.to_thread(resolve_request, model_config_json, model_preset)
+    elif model_config_json is not None or model_preset is not None:
+        raise HTTPException(400, "Model selection requires V4")
     tgt = _parse_target(target)
     source_name = (file.filename if file else Path(video_path).name if video_path is not None
                    else Path(urlsplit(video_url).path).name or "video")
     job = new_job("slice", name or source_name, {"target": tgt, "source_name": source_name,
                   "timestamps_only": timestamps_only, "descriptions": descriptions,
-                  "no_subtitles": no_subtitles, "chapter_mode": chapter_mode})
+                  "no_subtitles": no_subtitles, "chapter_mode": chapter_mode,
+                  **({"model_snapshot": snapshot} if snapshot is not None else {})})
     job["status"] = "uploading"
     save(job)
     jid, d = job["id"], JOBS / job["id"]
@@ -380,6 +432,9 @@ def resume(jid: str):
     if job["status"] not in ("failed", "cancelled") or jid in _procs:
         raise HTTPException(409, "仅可恢复已停止的失败或取消任务")
     _cancel.discard(jid)
+    if job["kind"] == "batch":
+        job["params"].pop("retry_task_ids", None)
+        save(job)
     job = update(jid, status="queued", message="等待恢复", error="")
     _q.put(jid)
     return public(job)
@@ -475,7 +530,7 @@ def edit_chapter(jid: str, idx: int, body: ChapterEdit):
 
 @app.get("/v1/jobs/{jid}/files/{path:path}", dependencies=[Depends(auth)], summary="下载文件（章节视频、字幕、竖屏成片、复核报告）")
 def download(jid: str, path: str):
-    base = _out(jid).resolve()
+    base = ((jdir(jid) / "out") if load(jid)["kind"] == "batch" else _out(jid)).resolve()
     f = (base / path).resolve()
     if base not in f.parents or not f.is_file() or "_中间文件" in f.parts:
         raise HTTPException(404, "文件不存在")

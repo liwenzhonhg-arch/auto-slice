@@ -1,0 +1,31 @@
+{
+  "model_registry": {
+    "llm-editor": {
+      "role": "llm",
+      "model_id": "REPLACE_WITH_EDITOR_HTTP_MODEL_ID",
+      "revision": "REPLACE_WITH_EDITOR_REVISION",
+      "weights": [
+        {"path": "/absolute/path/to/editor.bundle", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}
+      ],
+      "argv": ["/usr/local/bin/flashcli", "serve", "/absolute/path/to/editor.bundle", "--host", "127.0.0.1", "--port", "8791"],
+      "parameters": {
+        "accuracy": {"type": "float", "default": 0.99, "min": 0.0, "max": 1.0, "flag": "--accuracy-level"},
+        "sequence": {"type": "int", "default": 4096, "min": 512, "max": 8192, "flag": "--max-seq"},
+        "tokens": {"type": "int", "default": 512, "min": 32, "max": 2048, "app": "llm_max_tokens"},
+        "temperature": {"type": "float", "default": 0.2, "min": 0.0, "max": 2.0, "app": "llm_temperature"}
+      }
+    },
+    "llm-titles": {
+      "role": "llm",
+      "model_id": "REPLACE_WITH_TITLES_HTTP_MODEL_ID",
+      "revision": "REPLACE_WITH_TITLES_REVISION",
+      "weights": [
+        {"path": "/absolute/path/to/titles.bundle", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}
+      ],
+      "argv": ["/usr/local/bin/flashcli", "serve", "/absolute/path/to/titles.bundle", "--host", "127.0.0.1", "--port", "8791"],
+      "parameters": {
+        "tokens": {"type": "int", "default": 256, "min": 32, "max": 2048, "app": "llm_max_tokens"}
+      }
+    }
+  }
+}

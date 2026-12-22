@@ -17,18 +17,21 @@
       "model_id": "REPLACE_WITH_ASR_HTTP_MODEL_ID",
       "revision": "REPLACE_WITH_ASR_BUNDLE_REVISION",
       "probe_audio": "",
+      "weights": [{"path": "/absolute/path/to/asr.bundle", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}],
       "argv": ["/usr/local/bin/flashcli", "serve", "/absolute/path/to/asr.bundle", "--host", "127.0.0.1", "--port", "8790", "--accuracy-level", "0.99"]
     },
     "llm": {
       "base_url": "http://127.0.0.1:8791",
       "model_id": "REPLACE_WITH_LLM_HTTP_MODEL_ID",
       "revision": "REPLACE_WITH_LLM_BUNDLE_REVISION",
+      "weights": [{"path": "/absolute/path/to/llm.bundle", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}],
       "argv": ["/usr/local/bin/flashcli", "serve", "/absolute/path/to/llm.bundle", "--host", "127.0.0.1", "--port", "8791", "--accuracy-level", "0.99", "--max-seq", "4096"]
     },
     "embedding": {
       "base_url": "http://127.0.0.1:8792",
       "model_id": "REPLACE_WITH_EMBEDDING_HTTP_MODEL_ID",
       "revision": "REPLACE_WITH_EMBEDDING_BUNDLE_REVISION",
+      "weights": [{"path": "/absolute/path/to/embedding.bundle", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}],
       "argv": ["/usr/local/bin/flashcli", "serve", "/absolute/path/to/embedding.bundle", "--host", "127.0.0.1", "--port", "8792", "--accuracy-level", "0.99"]
     }
   }

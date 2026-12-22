@@ -9,7 +9,7 @@ import time
 from http.server import ThreadingHTTPServer
 from pathlib import Path
 
-from mock_flashrt import Handler
+from mock_flashrt import Handler, MODELS
 
 p = argparse.ArgumentParser()
 p.add_argument("--role", required=True)
@@ -21,11 +21,17 @@ p.add_argument("--fail-start", action="store_true")
 p.add_argument("--fail-start-file", type=Path)
 p.add_argument("--fail-probe", action="store_true")
 p.add_argument("--ignore-term", action="store_true")
+p.add_argument("--model-id")
+p.add_argument("--weights")
+p.add_argument("--quality", type=int, default=1)
 args = p.parse_args()
+if args.model_id:
+    MODELS[args.role] = args.model_id
 
 
 def event(kind):
-    row = json.dumps({"kind": kind, "role": args.role, "pid": os.getpid(), "time": time.monotonic()}) + "\n"
+    row = json.dumps({"kind": kind, "role": args.role, "model_id": MODELS[args.role],
+                      "quality": args.quality, "pid": os.getpid(), "time": time.monotonic()}) + "\n"
     fd = os.open(args.events, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600)
     try:
         os.write(fd, row.encode())

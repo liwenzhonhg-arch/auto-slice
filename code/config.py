@@ -142,8 +142,26 @@ def correction_terms():
     return list(dict.fromkeys(t.strip() for t in terms))
 
 _cfg = load_config()
+_identity_cfg = None
+if os.environ.get("AUTOSLICE_V4_STAGE_MODEL"):
+    stage_model = json.loads(os.environ["AUTOSLICE_V4_STAGE_MODEL"])
+    role = stage_model["role"]
+    if role not in ("asr", "llm", "embedding"):
+        raise ValueError("Invalid V4 stage model role")
+    _identity_cfg = dict(_cfg)
+    _cfg[role + "_model"] = stage_model["model_id"]
+    _cfg[role + "_bundle"] = stage_model["revision"]
+    _cfg[role + "_launch_sha256"] = stage_model["launch_sha256"]
+    for key, value in stage_model.get("application_parameters", {}).items():
+        if key not in _cfg or not key.startswith(role + "_") or key.endswith("_api_key"):
+            raise ValueError("Invalid V4 stage parameter")
+        _cfg[key] = value
+    if (_cfg["llm_max_tokens"] >= _cfg["llm_context_limit"]
+            or _cfg["asr_max_segment"] < _cfg["asr_min_segment"]):
+        raise ValueError("Invalid V4 stage model limits")
 
-def inference_identity():
+def inference_identity(task_base=False):
     """Non-secret settings that can change generated results."""
-    return {k: v for k, v in _cfg.items() if k.startswith(("asr_", "llm_", "embedding_"))
+    cfg = _identity_cfg if task_base and _identity_cfg is not None else _cfg
+    return {k: v for k, v in cfg.items() if k.startswith(("asr_", "llm_", "embedding_"))
             and not k.endswith("_api_key") and not (k.endswith("_launch_sha256") and not v)}

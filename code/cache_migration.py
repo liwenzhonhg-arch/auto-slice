@@ -140,8 +140,9 @@ def import_caches(source_out, work, identity, trust_legacy=False):
     else:
         raise ValueError("Unsupported cache source format")
     v2_import = version == 2 and locals().get("v2_import", False) and old_stage != new_stage
-    old_asr = scoped(settings, "asr")
-    new_asr = scoped(current, "asr")
+    old_asr = (old.get("stages", {}).get("1", {}).get("settings", scoped(settings, "asr"))
+               if version == 2 else scoped(settings, "asr"))
+    new_asr = identity.get("stages", {}).get("1", {}).get("settings", scoped(current, "asr"))
     settings_match = (compatible_settings(old_asr, new_asr, "asr", trust_legacy) or
                       (v2_import and compatible_settings(old_asr, {k: v for k, v in new_asr.items()
                                                                   if k not in V3_ASR_OPTIONS}, "asr", trust_legacy)))
@@ -188,8 +189,9 @@ def import_caches(source_out, work, identity, trust_legacy=False):
         report["asr"] = "已校验并复用；历史时间戳精度未知" if v2_import else "已校验并复用"
     embedding_marker = next((m for m in ("stage_4_plan.json", "stage_4.json")
                              if verified_outputs(source, m, ("embeddings.json",))), None)
-    old_embedding = scoped(settings, "embedding")
-    new_embedding = scoped(current, "embedding")
+    old_embedding = (old.get("stages", {}).get("4", {}).get("settings", scoped(settings, "embedding"))
+                     if version == 2 else scoped(settings, "embedding"))
+    new_embedding = identity.get("stages", {}).get("4", {}).get("settings", scoped(current, "embedding"))
     embedding_rekey = None
     if not emb_compatible or not compatible_settings(old_embedding, new_embedding, "embedding", trust_legacy):
         report["embedding"] = "重新运行，向量实现或模型配置不同"

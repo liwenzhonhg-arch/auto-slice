@@ -1,0 +1,11 @@
+{
+  "models": {
+    "asr": {"id": "asr"},
+    "embedding": {"id": "embedding"}
+  },
+  "stages": {
+    "correction": {"id": "llm-editor", "parameters": {"tokens": 512, "temperature": 0.2}},
+    "describe": {"id": "llm-editor", "parameters": {"tokens": 512, "temperature": 0.2}},
+    "titles": {"id": "llm-titles", "parameters": {"tokens": 256}}
+  }
+}

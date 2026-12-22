@@ -44,10 +44,14 @@ class ManagerClient:
     def credential(self, task=None):
         return ".".join([self.token, self.session] + ([task] if task else []))
 
-    def request(self, path, method="GET", timeout=10, task=None):
+    def request(self, path, method="GET", timeout=10, task=None, payload=None):
+        headers = {"Authorization": "Bearer " + self.credential(task)}
+        data = b"" if method == "POST" else None
+        if payload is not None:
+            data = json.dumps(payload, allow_nan=False).encode("utf-8")
+            headers["Content-Type"] = "application/json"
         req = urllib.request.Request(self.url + path, method=method,
-                                     data=b"" if method == "POST" else None,
-                                     headers={"Authorization": "Bearer " + self.credential(task)})
+                                     data=data, headers=headers)
         try:
             with self.opener.open(req, timeout=timeout) as r:
                 return json.loads(r.read(1024 * 1024))
@@ -59,6 +63,17 @@ class ManagerClient:
             raise ManagerClientError(message, exc.code) from exc
         except (OSError, urllib.error.URLError, ValueError) as exc:
             raise ManagerClientError("Cannot reach Model Manager: " + type(exc).__name__) from exc
+
+    def catalog(self):
+        return self.request("/v1/registry")["models"]
+
+    def validate(self, selection=None, snapshot=None, stages=None):
+        payload = ({"snapshot": snapshot} if snapshot is not None else
+                   {"models": {} if selection is None else selection, "stages": {} if stages is None else stages})
+        return self.request("/v1/models/validate", "POST", timeout=600, payload=payload)
+
+    def bind(self, task, snapshot):
+        return self.request("/v1/tasks/bind", "POST", timeout=600, task=task, payload={"snapshot": snapshot})
 
     def acquire(self, wait_seconds=300):
         end = time.monotonic() + wait_seconds
@@ -99,8 +114,9 @@ class ManagerClient:
         finally:
             self.leased = False
 
-    def environment(self, models, task, timeout=900):
+    def environment(self, models, task, timeout=900, stage_model=None):
         env = dict(os.environ)
+        env.pop("AUTOSLICE_V4_STAGE_MODEL", None)
         for role, model in models.items():
             prefix = "FLASHRT_" + role.upper() + "_"
             env[prefix + "BASE_URL"] = self.url + "/" + role
@@ -108,5 +124,9 @@ class ManagerClient:
             env[prefix + "BUNDLE"] = model["revision"]
             env[prefix + "LAUNCH_SHA256"] = model["launch_sha256"]
             env[prefix + "API_KEY"] = self.credential(task)
+            for key, value in model.get("application_parameters", {}).items():
+                env["FLASHRT_" + key.upper()] = json.dumps(value) if not isinstance(value, str) else value
         env["FLASHRT_REQUEST_TIMEOUT"] = str(timeout)
+        if stage_model:
+            env["AUTOSLICE_V4_STAGE_MODEL"] = json.dumps(stage_model, allow_nan=False)
         return env

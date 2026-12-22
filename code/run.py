@@ -112,28 +112,44 @@ def execute(cmd, stage):
     if result.returncode:
         raise RuntimeError(f"Stage {stage} exited with code {result.returncode}")
 
-def identity(video, target, chapter_mode=None, output_options=None, video_sha256=None):
+def identity(video, target, chapter_mode=None, output_options=None, video_sha256=None, model_snapshot=None):
     from cache_migration import embedding_contract, scoped, symbols
-    settings = config.inference_identity()
+    settings = config.inference_identity(task_base=True)
+    overrides = (model_snapshot or {}).get("stages", {})
+
+    def stage_settings(phase):
+        model = overrides.get(phase)
+        if not model:
+            return settings
+        result = dict(settings)
+        role = model["role"]
+        result[role + "_model"] = model["model_id"]
+        result[role + "_bundle"] = model["revision"]
+        result[role + "_launch_sha256"] = model["launch_sha256"]
+        result.update(model.get("application_parameters", {}))
+        return result
+
     def sources(*names):
         return {name: source_digest(HERE / name) for name in names}
     stages = {}
-    stages["1"] = {"sources": sources("step1_asr.py", "state.py"), "settings": scoped(settings, "asr"),
+    stages["1"] = {"sources": sources("step1_asr.py", "state.py"), "settings": scoped(stage_settings("asr"), "asr"),
                    "client": symbols("flashrt_client.py", ["_json_object", "_multipart",
                        "FlashRTClient._request", "FlashRTClient.transcribe"]),
                    "words": symbols("subtitles.py", ["normalized", "sentence_words"])}
     stages["2"] = {"upstream": digest_data(stages["1"]), "sources": sources("step2_filter.py", "state.py")}
     stages["3"] = {"upstream": digest_data(stages["2"]),
                    "sources": sources("step3_correct.py", "term_fixes.json", "llm.py", "flashrt_client.py"),
-                   "settings": scoped(settings, "llm"), "domain": config._cfg["correction_domain"],
+                   "settings": scoped(stage_settings("correction"), "llm"), "domain": config._cfg["correction_domain"],
                    "terms": config.correction_terms(), "batch_size": config._cfg["correction_batch_size"],
                    "mode": config._cfg["correction_mode"], "output": config._cfg["correction_output"],
                    "retries": [config._cfg["json_retries"], config._cfg["validation_retries"]]}
     contract = embedding_contract()
     stages["4"] = {"upstream": digest_data(stages["3"]), "sources": sources("step4_chapters.py", "segmenter.py", "strict_chapters.py"),
-                   "embedding_contract": contract, "settings": scoped(settings, "embedding"),
-                   "llm": scoped(settings, "llm"), "target": target, "chapter_mode": chapter_mode or config._cfg["chapter_mode"]}
+                   "embedding_contract": contract, "settings": scoped(stage_settings("plan"), "embedding"),
+                   "llm": scoped(stage_settings("describe"), "llm"), "target": target, "chapter_mode": chapter_mode or config._cfg["chapter_mode"]}
     stages["5"] = {"upstream": digest_data(stages["4"]), "sources": sources("step5_export.py", "subtitles.py", "titles.py", "strict_chapters.py")}
+    if "titles" in overrides or "describe" in overrides:
+        stages["5"]["titles_llm"] = scoped(stage_settings("titles"), "llm")
     stages["4"]["output_options"] = output_options or {}
     stages["5"]["output_options"] = output_options or {}
     if output_options and output_options.get("timestamps_only"):
@@ -360,7 +376,8 @@ def main(argv=None):
         video_sha256 = job.get("video_sha256")
         if not isinstance(video_sha256, str) or len(video_sha256) != 64:
             raise ValueError("Scheduled job has no verified source hash")
-    ident = identity(video, target, chapter_mode, output_options, video_sha256)
+    ident = identity(video, target, chapter_mode, output_options, video_sha256,
+                     job.get("model_snapshot") if args.scheduled else None)
     if state_path.exists():
         if args.reuse_from:
             parser.error("--reuse-from requires a new output directory")

@@ -9,7 +9,7 @@ from metrics import record
 from state import digest_data, digest_file, write_json
 
 
-def verified_embedding(work):
+def verified_embedding(work, rekey=True):
     work = Path(work)
     cache = work / "embeddings.json"
     body = work / "body_fixed.jsonl"
@@ -40,6 +40,8 @@ def verified_embedding(work):
                                            "contract": info["contract"]}))
         if data.get("identity") not in candidates:
             return False
+        if not rekey:
+            return True
         write_json(cache, {"identity": expected, "emb": data["emb"]})
         record("embedding_rekey", source_sha256=info["source_sha256"], result_sha256=digest_file(cache))
         return True

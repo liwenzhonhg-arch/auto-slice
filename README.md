@@ -10,6 +10,7 @@ V4 在 V3 的处理算法上增加宿主机模型管理和批量调度。项目�
 - 模型由宿主机普通用户启动。管理器验证 HTTP 模型 ID，串行切换并等待受管进程组退出。
 - 沿用 V3 的纠错提示词、standard/fast/off、full/sparse、分章算法、字幕、视频和竖屏导出。音频仍自动进入时间戳模式。
 - 任务状态、阶段记录、取消、重试和缓存保存在输出根目录的 `.auto-slice-v4` 中。每个任务的结果目录包含 V3 产物和 `task_metrics_v4.json`。
+- 创建任务时可选择模型和参数，按阶段覆盖默认模型。执行前可预览计划并保存预设。
 - V3 没有独立翻译步骤。V4 未新增翻译模型或业务提示词。
 
 ## 准备
@@ -39,7 +40,15 @@ flashcli serve --help
 
 示例中的模型路径、HTTP 模型 ID、版本标识和 CLI 参数均需按现场填写。`argv` 使用完整参数数组，管理器不执行 shell。三个模型必须以前台方式运行，分别监听宿主机回环地址。`revision` 应随模型文件变化而更新，推荐使用文件内容哈希。管理器还会对启动参数和已知运行时环境变量生成指纹，供缓存校验使用。
 
+V4 任务启动前会校验计划使用的模型权重。为每个模型填写 `weights`，并在 `argv` 中使用对应的绝对文件路径或包含该文件的模型目录。多文件权重需逐个填写 SHA-256。可在宿主机使用 `sha256sum` 获取哈希。旧配置缺少权重固定值时，请先补齐。管理器仍支持原有角色接口，V4 调度器会拒绝使用未校验的计划模型。
+
+需要注册多个模型时，将 [config/model-registry.example.json](config/model-registry.example.json) 的 `model_registry` 对象合并到宿主机 `manager.json`。示例路径、哈希、模型 ID、版本和 FlashCLI 参数都需要按现场替换。每个注册项声明 `role`、`model_id`、`revision`、`weights` 和固定 `argv`，并复用该角色的监听地址。修改配置后按原方式停止并重新启动管理器。
+
+`parameters` 只列出该模型实际支持的参数。`flag` 将校验后的值作为独立参数传给宿主机进程，`app` 设置 V3 已支持的应用参数。数值范围和字符串选项由宿主配置声明。布尔启动参数以 `true` 或 `false` 作为独立值传入。请先用现场的 `flashcli serve --help` 核对参数名称和格式。容器无法传入命令或模型文件路径。
+
 启动时先核对模型列表，再发送一次短推理请求验证服务。ASR 默认使用一秒 PCM 音调。若模型要求真实语音，可在 `asr` 配置中添加 `probe_audio`，指向宿主机上不超过 2 MiB 的 WAV 文件。预热耗时单独记录，并计入冷启动时间。
+
+监听地址、端口和模型路径须固定在注册项的 `argv` 中。动态参数不能覆盖这些选项，也不能与已有启动参数重复。
 
 若容器使用 Linux host 网络，默认 `127.0.0.1:8799` 即可。若使用桥接网络，将管理器 `listen_host` 改为宿主机桥接网关的具体地址，`allowed_clients` 限制为容器地址或所需网段，并按现场防火墙配置限制访问。容器的 `127.0.0.1` 此时指向容器自身。不要绑定所有网卡。
 
@@ -75,6 +84,47 @@ bash bin/start_v4.sh status --out-root /workspace/results/auto-slice/v4-batch
 
 音频批量可传入 `*.flac`。视频可使用 `--timestamps-only`，音频可用 `--descriptions` 开启导读。`--semantic-only` 关闭目标时长，`--target-min` 和 `--target-max` 必须同时提供。纠错配置继续使用 V3 的 `FLASHRT_CORRECTION_MODE`、`FLASHRT_CORRECTION_OUTPUT` 等参数。
 
+## 任务模型和执行计划
+
+先查看宿主机已注册的模型和参数定义
+
+~~~bash
+python3 code/models_v4.py list
+~~~
+
+复制 [config/task-models.example.json](config/task-models.example.json) 并按注册 ID 修改。`models` 设置 ASR、LLM、Embedding 的默认项，`stages` 可分别覆盖 `asr`、`correction`、`plan`、`describe`、`titles`。纠错、导读和标题都使用 LLM。未填写的阶段使用对应角色的默认项。任务配置不包含命令或凭据。
+
+~~~bash
+python3 code/models_v4.py preset-save daily config/task-models.example.json
+python3 code/models_v4.py preset-list
+python3 code/models_v4.py preset-show daily
+bash bin/start_v4.sh single /workspace/materials/auto-slice/video.mp4 \
+  /workspace/results/auto-slice/v4-single --preset daily --plan
+bash bin/start_v4.sh batch /workspace/materials/auto-slice/*.mp4 \
+  --out-root /workspace/results/auto-slice/v4-batch --preset daily --plan
+~~~
+
+`--plan` 输出模型版本、参数、阶段和预计加载顺序，不启动模型。确认后去掉 `--plan` 执行。缓存和是否有语音会影响实际阶段，调度时会再次判断。也可使用 `--model-config FILE` 直接传入配置。预设保存在 `AUTOSLICE_PRESET_DIR` 指定的目录，默认使用当前用户的 `~/.config/auto-slice-v4/presets`。预设保存已验证的版本、参数和权重指纹。模型变更后需重新保存。
+
+批量任务可为每个视频单独配置。每个 JSON 任务沿用 V3 的 `video`、`out` 等字段，额外支持 `model_config` 或已验证的 `model_snapshot`。任务自己的配置优先于命令行默认配置。`--manifest FILE` 接受包含媒体或任务 JSON 路径的数组，路径相对于清单文件。
+
+~~~json
+{
+  "video": "/workspace/materials/auto-slice/video.mp4",
+  "model_config": {
+    "stages": {
+      "correction": {"id": "llm-editor", "parameters": {"tokens": 512}}
+    }
+  }
+}
+~~~
+
+~~~bash
+bash bin/start_v4.sh batch --manifest jobs.json --out-root /workspace/results/auto-slice/v4-batch
+~~~
+
+任务快照保存在调度状态中，输出根目录的 `.auto-slice-v4/plans` 保存启动时的计划。恢复时会重新核对模型版本、权重和配置。配置变更需使用新输出目录，或重新选择原配置恢复。切换失败后可用 `--retry-failed` 重试，已完成的任务会跳过。`--retry-cancelled` 可恢复取消的任务。
+
 相同输入、配置和输出路径再次执行时，已完成且校验通过的任务自动跳过。失败任务使用 `--retry-failed` 重试，指定任务使用 `--retry TASK_ID`。取消后同样使用 `--retry TASK_ID` 恢复
 
 ~~~bash
@@ -90,6 +140,37 @@ HTTP 服务沿用 V3 的任务、章节、文件和竖屏接口。启动时设�
 ~~~bash
 bash bin/start_service_v4.sh
 ~~~
+
+V4 HTTP 接口均使用现有 Bearer API Key。单视频 `POST /v1/jobs` 的表单可传 `model_config` JSON 字符串或 `model_preset` 名称。批量创建和计划预览使用 JSON，示例如下。
+
+~~~json
+{
+  "mode": "batch",
+  "items": [
+    {"video_path": "/workspace/materials/auto-slice/a.mp4"},
+    {"video_path": "/workspace/materials/auto-slice/b.mp4", "model_preset": "daily"}
+  ],
+  "model_preset": "daily"
+}
+~~~
+
+| 接口 | 用途 |
+| --- | --- |
+| `GET /v1/models` | 查看注册模型和参数 |
+| `GET /v1/model-presets` | 列出预设 |
+| `PUT /v1/model-presets/{name}` | 使用任务模型配置 JSON 保存预设 |
+| `GET /v1/model-presets/{name}` | 查看预设快照 |
+| `DELETE /v1/model-presets/{name}` | 删除预设 |
+| `POST /v1/plans/preview` | 预览单视频或批量计划 |
+| `POST /v1/batches` | 创建批量任务 |
+| `GET /v1/jobs/{id}` | 查看阶段、模型和进度 |
+| `GET /v1/jobs/{id}/batch` | 查看批次报告 |
+| `POST /v1/jobs/{id}/batch/retry` | 重试指定失败或取消的任务，JSON 使用 `task_ids` 数组 |
+| `GET /v1/manager/status` | 查看宿主机当前运行模型 |
+
+预览的 `mode` 可为 `single` 或 `batch`。单视频需提供一个 `items`。批量接口要求 `video_path` 位于服务配置的 `allowed_input_dirs`。每项可覆盖 `model_config` 或 `model_preset`。可选字段包括 `timestamps_only`、`descriptions`、`no_subtitles`、`chapter_mode` 和 `target`。现有任务查询、取消、恢复和文件下载接口继续可用。
+
+上传或下载视频前也可省略 `items`，传入 `mode`、`model_config` 或 `model_preset`，以及 `timestamps_only`、`descriptions`。此时返回一个任务模板的加载顺序，媒体类型和缓存命中需在执行时确认。
 
 停止宿主机管理器时执行
 
