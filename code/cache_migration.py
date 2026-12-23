@@ -20,7 +20,8 @@ V3_PREVIOUS_ASR_SOURCES = {"step1_asr.py": "380cf7e958e9980166eaf790aa89c871e100
                            "state.py": V2_ASR_SOURCES["state.py"]}
 V3_E16_ASR_SOURCES = {"step1_asr.py": "9e4394eb86cb8f44f7d0021cd3b1bec946e3e004d34c35e5060c8ad3fe92964d",
                       "state.py": V2_ASR_SOURCES["state.py"]}
-V3_ASR_OPTIONS = {"asr_alignment_retries", "asr_allow_chunk_fallback", "asr_split_depth", "asr_split_min_seconds"}
+V3_ASR_OPTIONS = {"asr_alignment_retries", "asr_allow_chunk_fallback", "asr_split_depth", "asr_split_min_seconds",
+                  "asr_timing_policy"}
 LEGACY = {
     "step1_asr.py": "2a76bc20dfa80bdb3ed0015e4f9a16863446fb5bfa19adc03a612fee224f4d87",
     "segmenter.py": "b5af3838b4ba04d9cb6915529bac72ec9ea531cd378d1201796ddf02c235e6cd",
@@ -146,6 +147,8 @@ def import_caches(source_out, work, identity, trust_legacy=False):
     settings_match = (compatible_settings(old_asr, new_asr, "asr", trust_legacy) or
                       (v2_import and compatible_settings(old_asr, {k: v for k, v in new_asr.items()
                                                                   if k not in V3_ASR_OPTIONS}, "asr", trust_legacy)))
+    if v2_import and new_asr.get("asr_timing_policy") == "strict":
+        asr_compatible = False
     report = {}
     legacy_embedding_sha256 = None
     names = ("audio.wav", "segments.json", "sentences.jsonl")

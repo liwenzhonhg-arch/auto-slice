@@ -239,6 +239,11 @@ def normalize(source, explicit_out, args, run, config, default_snapshot, resolve
             "no_subtitles": not options["subtitles"], "source_name": options["source_name"],
             "source_id": options["source_id"], "model_snapshot": snapshot_models}
     spec.update({key: True for key in ("no_descriptions", "no_titles") if options.get(key)})
+    if job.get("reuse_partial_asr_from"):
+        value = job["reuse_partial_asr_from"]
+        if not isinstance(value, str) or not Path(value).is_absolute():
+            raise ValueError("Partial ASR source must be an absolute output path")
+        spec["reuse_partial_asr_from"] = value
     return spec
 
 
@@ -252,6 +257,8 @@ def job_file(task, meta):
                       "source_name": task["source_name"], "source_id": task["source_id"],
            "model_snapshot": task["model_snapshot"]}
     job.update({key: True for key in ("no_descriptions", "no_titles") if task.get(key)})
+    if task.get("reuse_partial_asr_from"):
+        job["reuse_partial_asr_from"] = task["reuse_partial_asr_from"]
     write_json(path, job)
     return path
 
@@ -361,6 +368,8 @@ def command_for(phase, jf, task):
         base += ["--reuse-from", task["reuse_from"]]
         if task.get("trust_legacy_runtime_config"):
             base += ["--trust-legacy-runtime-config"]
+    if phase == "prepare" and task.get("reuse_partial_asr_from") and not (work_dir(task) / "job_state.json").exists():
+        base += ["--reuse-partial-asr-from", task["reuse_partial_asr_from"]]
     return base + flags[phase]
 
 

@@ -107,7 +107,9 @@ def make_plan(work):
     if mode == "strict" and target:
         from strict_chapters import strict_cuts
         cuts = strict_cuts(S, P, E, sil, total, target)
-    chosen = segmenter.choose(S, P, E, total, target=target, mode=mode) if cuts is None else []
+    estimated = any(s.get("timing_source") in ("chunk", "chunk_estimate") for s in S)
+    chosen = (segmenter.choose(S, P, E, total, target=target, mode=mode)
+              if cuts is None and not (mode == "strict" and estimated) else [])
     warnings = []
     if target:
         edges = [0.0] + ([c["time"] for c in cuts] if cuts is not None else [S[k]["start"] for k, _, _ in chosen]) + [total]
@@ -121,6 +123,8 @@ def make_plan(work):
         why = f"得分{sc:.2f}（{explain(parts, sc)}）"
         weak = []
         if parts.get("forced"): weak.append("按时长切的，话题可能没变")
+        if S[k].get("timing_source") in ("chunk", "chunk_estimate"):
+            weak.append("时间戳为分块估算")
         if parts["pause"] < LOW_PAUSE: weak.append(f"此处停顿只有{parts['pause']}秒")
         if sc < LOW_SCORE: weak.append(f"综合得分偏低({sc:.2f})")
         if weak:

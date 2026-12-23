@@ -9,7 +9,7 @@ import tempfile
 import threading
 import time
 import uuid
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from .plans import PHASES
@@ -39,6 +39,7 @@ class TaskSpec:
     snapshot: dict
     options: dict
     processing: dict
+    reuse_sources: dict = field(default_factory=dict)
 
     def document(self):
         return dict(format=1, **asdict(self))
@@ -47,7 +48,7 @@ class TaskSpec:
     def from_document(cls, value):
         if not isinstance(value, dict) or value.get("format") != 1:
             raise ValueError("任务配置版本无效")
-        return cls(**{key: value[key] for key in cls.__dataclass_fields__})
+        return cls(**{key: value[key] for key in cls.__dataclass_fields__ if key in value})
 
     def outputs(self):
         if self.mode not in ("single", "batch") or not self.sources:
@@ -76,6 +77,8 @@ def write_task_files(directory, spec, outputs):
     jobs = []
     for index, (source, output) in enumerate(zip(spec.sources, outputs, strict=True)):
         job = dict(spec.options, video=source, out=output)
+        if source in spec.reuse_sources:
+            job["reuse_partial_asr_from"] = spec.reuse_sources[source]
         path = directory / "jobs" / (str(index) + ".json")
         write_json(path, job)
         jobs.append(str(path))
@@ -101,7 +104,7 @@ def task_environment(spec):
     env = dict(os.environ)
     env.pop("AUTOSLICE_MANAGER_TOKEN", None)
     for key, value in spec.processing.items():
-        env["FLASHRT_" + key.upper()] = str(value)
+        env["FLASHRT_" + key.upper()] = value if isinstance(value, str) else json.dumps(value, allow_nan=False)
     env.update(PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1", PYTHONDONTWRITEBYTECODE="1")
     return env
 

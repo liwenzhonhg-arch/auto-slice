@@ -89,6 +89,13 @@ class CliInteractionTests(unittest.TestCase):
             launch.assert_not_called()
 
     def test_parameter_definitions_and_offline_doctor(self):
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch("envcheck.check_processing", return_value=[]):
+            root = Path(tmp)
+            with mock.patch.object(sys, "executable", str(root / "auto-slice-v3-venv/bin/python")):
+                self.assertFalse(any(row[0] == "bad" and row[1] == "旧版配置" for row in ui.local_checks()))
+            os.environ["FLASHRT_CONFIG"] = str(root / "auto-slice-v3/code/config.json")
+            self.assertTrue(any(row[1] == "旧版配置" for row in ui.local_checks()))
         with mock.patch("builtins.input", side_effect=["bad", "true"]):
             self.assertTrue(ui.parameter_value("enabled", {"type": "bool", "default": False}))
         with mock.patch("builtins.input", side_effect=["0.8", "0.9"]):

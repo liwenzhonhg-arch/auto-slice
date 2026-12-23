@@ -1,5 +1,77 @@
 # V4.3 K3 CLI 工作台
 
+## V4.3.1 更新与故障恢复
+
+### 容器更新
+
+先在 CLI 菜单 4 确认没有正在运行的任务。退出 CLI 后台任务仍会继续。宿主机执行
+
+~~~bash
+docker exec -it k3-ai-host bash
+~~~
+
+如果现有目录是 `feature/v4.3-cli-agent` 的 Git 工作区，在容器内执行以下命令。命令在分支或提交不符合预期时停止。
+
+~~~bash
+cd /workspace/apps/auto-slice-v4.2
+test "$(git branch --show-current)" = feature/v4.3-cli-agent || exit 1
+test "$(git rev-parse HEAD)" = 549696b4151890fae50f0b704c4582e9d8e668ba || exit 1
+git diff --quiet && git diff --cached --quiet || exit 1
+git fetch origin feature/v4.3-cli-agent
+git merge --ff-only FETCH_HEAD
+git rev-parse HEAD
+bash bin/doctor_cli.sh
+bash bin/start_cli.sh
+~~~
+
+如果原目录不是对应的干净 Git 工作区，可在容器内克隆独立目录。保留原目录，沿用已有 CLI 配置和虚拟环境。
+
+~~~bash
+APP=/workspace/apps/auto-slice-v4.3.1
+test ! -e "$APP" || exit 1
+git clone --branch feature/v4.3-cli-agent --single-branch \
+  https://github.com/liwenzhonhg-arch/auto-slice.git "$APP"
+cd "$APP"
+bash bin/doctor_cli.sh
+bash bin/start_cli.sh
+~~~
+
+本次无宿主机管理器代码或配置变更。无需重启管理器、重建容器或重新安装依赖。更新后请核对 `git rev-parse HEAD` 与交付提交一致。
+
+### 恢复失败任务
+
+菜单 6 可从任务历史恢复，也可选择从 V4.3 旧输出恢复。没有历史记录时使用后者，输入旧输出目录及原始素材绝对路径，选择原模型配置和兼容模式。程序核对素材、模型配置、预处理哈希和各分段时间戳，在新的相邻目录保存结果。已校验的成功分段复用，损坏或无法证明质量的分段重新识别。旧缓存没有逐段内容哈希，迁移会做结构和时间校验，不能证明历史文本未被人工改动。
+
+例如旧输出为 `/workspace/results/auto-slice-v4.3/4-4ce9389b41c4`，原始素材为 `/workspace/materials/auto-slice/audio/4.flac`。新输出路径会在确认计划前显示。若模型或配置不匹配，程序停止迁移，请使用原配置或创建新任务。原目录保持不变。
+
+### 短音频 ASR 诊断
+
+菜单 8 可选择模型、参数、区间和是否保存原始响应。也可在容器中执行
+
+~~~bash
+bash bin/diagnose_asr.sh --list-models
+bash bin/diagnose_asr.sh --audio /workspace/materials/auto-slice/audio/4.flac \
+  --start 0 --duration 20 --variant asr
+~~~
+
+已知失败分段编号时，使用从 0 开始的编号复测原区间
+
+~~~bash
+bash bin/diagnose_asr.sh --audio /workspace/materials/auto-slice/audio/4.flac \
+  --segment-from /workspace/results/auto-slice-v4.3/4-4ce9389b41c4 --segment 0
+~~~
+
+将 `0` 替换为诊断日志中的实际分段编号。旧版没有诊断日志时，可查看任务日志最后一条 `进度 N/M`，下一段的编号为 `N`，尚未完成任何段时从 `0` 开始。`--segment-from` 会核对素材哈希。`--variant` 可重复，用 `ID=JSON` 指定已声明参数。以下示例仅在列表声明 `accuracy` 时适用
+
+~~~bash
+bash bin/diagnose_asr.sh --audio /workspace/materials/auto-slice/audio/4.flac \
+  --start 0 --duration 20 --variant 'asr={"accuracy":0.99}' --variant 'asr={"accuracy":0.95}'
+~~~
+
+每次诊断输出独立目录及 `summary.json`、各模型的 `diagnostics.jsonl`。默认不保存转录文本。`--raw-response` 显式开启后，原始响应保存在私有 `raw/` 目录，可能含隐私信息。不会上传。`--policy strict|compatible|estimate` 选择对齐策略。先检查 `lease_released`，释放未确认时在管理器状态中核对租约。
+
+先用短区间验证真实模型，再针对失败区间诊断。核对 `timing_source`、异常数量和原始与裁剪后的数值。确认文本、字幕和章节质量后再恢复长任务。兼容模式优先词级对齐，必要时使用可靠句级对齐。估算模式需人工复核。严格模式要求词级对齐。
+
 工作台在容器内运行，使用现有 Model Manager、V4 调度器和 V3 视频处理流程。真实模型由宿主机普通用户运行的 Model Manager 管理。CLI 不启动 Web 服务，也不会修改宿主机系统、Docker 网络或模型文件。
 
 ## 一次性准备

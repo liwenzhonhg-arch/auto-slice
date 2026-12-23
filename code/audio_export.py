@@ -3,6 +3,7 @@ import csv
 import io
 import json
 import sys
+from collections import Counter
 from pathlib import Path
 from state import digest_file, write_json, write_text
 from step5_export import make_srt
@@ -40,7 +41,8 @@ def main(media, work, output):
     write_text(output / "timestamps.csv", buf.getvalue())
     write_json(output / "timestamps.json", {"source": {"name": source_name, "id": source_id, "sha256": sha},
                  "timeline": "decoded audio from first selected audio stream; verify source offset against original video",
-                 "chapter_mode": plan.get("mode"), "target": plan.get("target"), "chapters": rows})
+                 "chapter_mode": plan.get("mode"), "target": plan.get("target"), "chapters": rows,
+                 "timing_sources": dict(Counter(s.get("timing_source", "unknown") for s in sentences))})
     write_text(output / "transcript.txt", "\n".join(s["text"] for s in sentences) + "\n")
     if options.get("subtitles", True):
         write_text(output / "subtitles.srt", make_srt(sentences, 0, plan["total"]))
@@ -58,6 +60,7 @@ def main(media, work, output):
             report.append(f"- {row['start_seconds']:.3f}–{row['end_seconds']:.3f} 秒：{'；'.join(row['warnings'])}")
     low = sum(s.get("timing_precision") == "unknown_legacy" or s.get("timing_source") in ("chunk", "chunk_estimate") for s in sentences)
     report += ["", f"低精度或历史精度未知句子：{low}；请结合原素材抽查。", "时长达标不代表语义或剪辑质量达标。"]
+    report.append("时间来源统计：" + json.dumps(dict(Counter(s.get("timing_source", "unknown") for s in sentences)), ensure_ascii=False))
     write_text(output / "review_report.md", "\n".join(report) + "\n")
 
 if __name__ == "__main__":

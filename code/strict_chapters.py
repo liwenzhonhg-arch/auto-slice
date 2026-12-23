@@ -16,7 +16,8 @@ def word_boundaries(sentences, total):
     result = []
     active = active_counter(sentences)
     for index, sentence in enumerate(sentences):
-        if sentence.get("timing_precision") == "unknown_legacy" or sentence.get("timing_source") in ("chunk", "chunk_estimate"):
+        if (sentence.get("timing_precision") == "unknown_legacy"
+                or sentence.get("timing_source") in ("segment", "split_segment", "chunk", "chunk_estimate")):
             continue
         words = sentence.get("words") or []
         text = sentence["text"]
@@ -93,7 +94,9 @@ def strict_cuts(sentences, pauses, vectors, silences, total, target):
     scored = segmenter.score_gaps(sentences, pauses, vectors) if len(sentences) > 1 else []
     sentence = [{"time": sentences[k]["start"], "kind": "sentence", "index": k,
                  "score": score, "pause": parts["pause"], "parts": parts}
-                for k, score, parts in scored if sentences[k]["start"] >= sentences[k-1]["end"]]
+                for k, score, parts in scored if sentences[k]["start"] >= sentences[k-1]["end"]
+                and sentences[k].get("timing_source") not in ("chunk", "chunk_estimate")
+                and sentences[k-1].get("timing_source") not in ("chunk", "chunk_estimate")]
     result = _feasible(sentence, lo, hi, total)
     if result is not None:
         return result

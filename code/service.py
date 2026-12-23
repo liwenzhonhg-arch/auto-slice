@@ -97,6 +97,7 @@ _q = queue.Queue()
 _procs = {}            # job_id -> 正在跑的子进程
 _cancel = set()
 _stopping = threading.Event()
+_worker_thread = None
 
 def _stop_process(p):
     if p.poll() is not None:
@@ -166,9 +167,10 @@ def _run_cmd(jid, cmd, on_line):
                FLASHRT_METRICS_PATH=str(JOBS / jid / "metrics.jsonl"), FLASHRT_STAGE="vertical")
     p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, encoding="utf-8",
                          errors="replace", env=env, cwd=str(HERE), start_new_session=os.name != "nt")
-    _procs[jid] = p
-    if jid in _cancel:
-        _stop_process(p)
+    with _lock:
+        _procs[jid] = p
+        if jid in _cancel or _stopping.is_set():
+            _stop_process(p)
     try:
         for line in p.stdout:
             line = line.rstrip()
@@ -176,7 +178,6 @@ def _run_cmd(jid, cmd, on_line):
             on_line(line)
         return p.wait()
     finally:
-        _procs.pop(jid, None)
         log.close()
 
 
@@ -282,32 +283,47 @@ def worker():
     while True:
         jid = _q.get()
         try:
-            job = load(jid)
-            if jid in _cancel or job["status"] == "cancelled":
-                continue
-            update(jid, status="running", message="开始处理", error="")
+            if jid is None:
+                return
+            with _lock:
+                if _stopping.is_set():
+                    continue
+                job = load(jid)
+                if jid in _cancel or job["status"] != "queued":
+                    continue
+                _procs[jid] = None
+                update(jid, status="running", message="开始处理", error="")
             rc = (_do_slice(job) if job["kind"] == "slice" else
                   _do_batch(job) if job["kind"] == "batch" else _do_vertical(job))
-            if _stopping.is_set():
-                update(jid, status="queued", message="服务停止，等待恢复")
-            elif jid in _cancel:
-                update(jid, status="cancelled", message="已取消")
-            elif rc == 0:
-                update(jid, status="done", progress=100, message="完成")
-            else:
-                tail = (JOBS / jid / "log.txt").read_text(encoding="utf-8", errors="replace").strip().splitlines()[-3:]
-                update(jid, status="failed", message="失败", error=" / ".join(tail))
+            with _lock:
+                if jid in _cancel:
+                    update(jid, status="cancelled", message="已取消")
+                elif _stopping.is_set():
+                    update(jid, status="queued", message="服务停止，等待恢复")
+                elif rc == 0:
+                    update(jid, status="done", progress=100, message="完成")
+                else:
+                    tail = (JOBS / jid / "log.txt").read_text(encoding="utf-8", errors="replace").strip().splitlines()[-3:]
+                    update(jid, status="failed", message="失败", error=" / ".join(tail))
         except Exception as e:
             try:
-                update(jid, status="failed", message="失败", error=repr(e))
+                if jid in _cancel:
+                    update(jid, status="cancelled", message="已取消")
+                elif _stopping.is_set():
+                    update(jid, status="queued", message="服务停止，等待恢复")
+                else:
+                    update(jid, status="failed", message="失败", error=repr(e))
             except Exception:
                 pass
         finally:
+            with _lock:
+                _procs.pop(jid, None)
             _q.task_done()
 
 
 @app.on_event("startup")
 def _startup():
+    global _worker_thread
     _stopping.clear()
     for d in sorted(JOBS.iterdir()):          # 重启后：没做完的任务接着做
         try:
@@ -317,15 +333,32 @@ def _startup():
         if job["status"] in ("queued", "running"):
             update(job["id"], status="queued", message="服务重启，重新排队（会从断点继续）")
             _q.put(job["id"])
-    threading.Thread(target=worker, daemon=True).start()
+    _worker_thread = threading.Thread(target=worker, daemon=True)
+    _worker_thread.start()
 
 @app.on_event("shutdown")
 def _shutdown():
     # Stop only child processes started by this application. Running jobs
     # remain recoverable when the service starts again.
-    _stopping.set()
-    for p in list(_procs.values()):
-        _stop_process(p)
+    with _lock:
+        _stopping.set()
+        for p in list(_procs.values()):
+            if p is not None:
+                _stop_process(p)
+        _q.put(None)
+    if _worker_thread is not None:
+        _worker_thread.join(timeout=35)
+        if _worker_thread.is_alive():
+            with _lock:
+                for p in list(_procs.values()):
+                    if p is not None and p.poll() is None:
+                        try:
+                            p.kill()
+                        except ProcessLookupError:
+                            pass
+            _worker_thread.join(timeout=5)
+            if _worker_thread.is_alive():
+                logging.error("Auto-Slice worker did not stop before service shutdown")
 
 
 # ---------------------------------------------------------------- 接口：任务
@@ -422,27 +455,29 @@ def get_job(jid: str):
 
 @app.post("/v1/jobs/{jid}/cancel", dependencies=[Depends(auth)], summary="取消任务")
 def cancel(jid: str):
-    job = load(jid)
-    if job["status"] in ("done", "failed", "cancelled"):
-        return public(job)
-    _cancel.add(jid)
-    p = _procs.get(jid)
-    if p:
-        _stop_process(p)
-    return public(update(jid, status="cancelled", message="已取消"))
+    with _lock:
+        job = load(jid)
+        if job["status"] in ("done", "failed", "cancelled"):
+            return public(job)
+        _cancel.add(jid)
+        p = _procs.get(jid)
+        if p:
+            _stop_process(p)
+        return public(update(jid, status="cancelled", message="已取消"))
 
 @app.post("/v1/jobs/{jid}/resume", dependencies=[Depends(auth)], summary="恢复失败或取消的任务")
 def resume(jid: str):
-    job = load(jid)
-    if job["status"] not in ("failed", "cancelled") or jid in _procs:
-        raise HTTPException(409, "仅可恢复已停止的失败或取消任务")
-    _cancel.discard(jid)
-    if job["kind"] == "batch":
-        job["params"].pop("retry_task_ids", None)
-        save(job)
-    job = update(jid, status="queued", message="等待恢复", error="")
-    _q.put(jid)
-    return public(job)
+    with _lock:
+        job = load(jid)
+        if job["status"] not in ("failed", "cancelled") or jid in _procs:
+            raise HTTPException(409, "仅可恢复已停止的失败或取消任务")
+        _cancel.discard(jid)
+        if job["kind"] == "batch":
+            job["params"].pop("retry_task_ids", None)
+            save(job)
+        job = update(jid, status="queued", message="等待恢复", error="")
+        _q.put(jid)
+        return public(job)
 
 
 @app.delete("/v1/jobs/{jid}", dependencies=[Depends(auth)], summary="删除任务及其全部文件")

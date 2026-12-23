@@ -71,6 +71,8 @@ def split_ranges(text, limit):
 
 def word_clock(sentence):
     """Return a boundary clock for reliable original or conservatively aligned text."""
+    if sentence.get("timing_source") in ("segment", "split_segment", "chunk", "chunk_estimate"):
+        return None
     words = sentence.get("words") or []
     if not words:
         return None
@@ -101,7 +103,7 @@ def word_clock(sentence):
 
 def subtitle_cues(sentences, origin, end, limit):
     """Return millisecond cues within the chapter, with strictly positive durations."""
-    cues, last = [], 0
+    cues, last, pending = [], 0, ""
     ceiling = max(0, round((end - origin) * 1000))
     for s in sentences:
         text = s["text"]
@@ -114,6 +116,8 @@ def subtitle_cues(sentences, origin, end, limit):
             if cues:
                 x, y, old = cues[-1]
                 cues[-1] = (x, y, old + text)
+            else:
+                pending += text
             continue
         clock = word_clock(s)
         length = max(1, len(text))
@@ -129,7 +133,15 @@ def subtitle_cues(sentences, origin, end, limit):
                 if cues:
                     u, v, old = cues[-1]
                     cues[-1] = (u, v, old + text[l:r])
+                else:
+                    pending += text[l:r]
                 continue
-            cues.append((x, y, text[l:r].strip()))
+            cues.append((x, y, pending + text[l:r].strip()))
+            pending = ""
             last = y
+    if pending:
+        if not cues:
+            raise ValueError("Subtitle text cannot be represented at millisecond precision")
+        a, b, text = cues[-1]
+        cues[-1] = (a, b, text + pending)
     return cues

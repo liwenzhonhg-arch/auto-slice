@@ -266,7 +266,7 @@ class V3Tests(unittest.TestCase):
             result = step1_asr.transcribe_interval(client, "unused", 10, 20, Path(temp), 0)
             self.assertEqual(client.calls, 3)
             self.assertEqual([x["start"] for x in result["segments"]], [0.2, 5.2])
-            self.assertEqual([x["timing_source"] for x in result["segments"]], ["segment", "segment"])
+            self.assertEqual([x["timing_source"] for x in result["segments"]], ["split_segment", "split_segment"])
 
     def test_split_asr_resume_reuses_completed_child(self):
         invalid = {"text": "啊。", "segments": [{"start": 0, "end": 0, "text": "啊。"}]}

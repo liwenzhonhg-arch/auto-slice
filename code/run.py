@@ -141,7 +141,8 @@ def identity(video, target, chapter_mode=None, output_options=None, video_sha256
     def sources(*names):
         return {name: source_digest(HERE / name) for name in names}
     stages = {}
-    stages["1"] = {"sources": sources("step1_asr.py", "state.py"), "settings": scoped(stage_settings("asr"), "asr"),
+    stages["1"] = {"sources": sources("step1_asr.py", "state.py", "asr_timing.py", "asr_pipeline.py", "asr_diagnostics.py"),
+                   "settings": scoped(stage_settings("asr"), "asr"),
                    "client": symbols("flashrt_client.py", ["_json_object", "_multipart",
                        "FlashRTClient._request", "FlashRTClient.transcribe"]),
                    "words": symbols("subtitles.py", ["normalized", "sentence_words"])}
@@ -334,6 +335,7 @@ def main(argv=None):
     parser.add_argument("--chapter-mode", choices=("balanced", "strict", "semantic"), help="Chapter planning mode")
     parser.add_argument("--semantic-only", action="store_true", help="Disable duration targets")
     parser.add_argument("--reuse-from", type=Path, help="Import verified ASR and embedding caches from an older output directory")
+    parser.add_argument("--reuse-partial-asr-from", type=Path, help="Import revalidated partial ASR into a new output directory")
     parser.add_argument("--trust-legacy-runtime-config", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--import-only", action="store_true", help="Import and inspect caches without contacting models or running stages")
     parser.add_argument("--prepare-only", action="store_true", help="Prepare audio and segments without inference")
@@ -341,6 +343,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if args.import_only and not args.reuse_from:
         parser.error("--import-only requires --reuse-from")
+    if args.reuse_from and args.reuse_partial_asr_from:
+        parser.error("Choose either full cache import or partial ASR import")
     if args.trust_legacy_runtime_config and not args.reuse_from:
         parser.error("--trust-legacy-runtime-config requires --reuse-from")
     if args.from_stage > args.stop_after:
@@ -391,7 +395,7 @@ def main(argv=None):
     ident = identity(video, target, chapter_mode, output_options, video_sha256,
                      job.get("model_snapshot") if args.scheduled else None)
     if state_path.exists():
-        if args.reuse_from:
+        if args.reuse_from or args.reuse_partial_asr_from:
             parser.error("--reuse-from requires a new output directory")
         state = load_json(state_path)
         if state.get("identity") != ident:
@@ -411,6 +415,13 @@ def main(argv=None):
             if args.reuse_from.resolve() == out.resolve():
                 parser.error("Cache source and destination must differ")
             import_caches(args.reuse_from, work, ident, trust_legacy=args.trust_legacy_runtime_config)
+        if args.reuse_partial_asr_from:
+            if args.reuse_partial_asr_from.resolve() == out.resolve():
+                parser.error("Partial ASR import requires a new output directory")
+            from asr_recovery import import_partial
+            from asr_pipeline import policy
+            result = import_partial(args.reuse_partial_asr_from, work, ident, policy())
+            print(f"部分 ASR 缓存已校验，复用 {result['accepted']}，重新识别 {result['skipped']}。", flush=True)
         write_json(state_path, state)
     write_json(work / "options.json", {"target": target, "chapter_mode": chapter_mode, **output_options})
     if args.import_only:

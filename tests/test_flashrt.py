@@ -120,9 +120,9 @@ class FlashRTTests(unittest.TestCase):
             parse_transcript({"text": "x", "segments": [{"text": "x", "start": 3, "end": 4}]}, 2)
         with self.assertRaises(ResponseError):
             parse_transcript({"text": ""}, 2)
-        fallback = parse_transcript({"text": "第一句。第二句。", "words": [
-            {"word": "第一句", "start": 0.1, "end": 0.8}, {"word": "missing", "start": 1, "end": 1.8}]}, 2)
-        self.assertEqual(fallback["timing_source"], "chunk")
+        with self.assertRaises(ResponseError):
+            parse_transcript({"text": "第一句。第二句。", "words": [
+                {"word": "第一句", "start": 0.1, "end": 0.8}, {"word": "missing", "start": 1, "end": 1.8}]}, 2)
         with self.assertRaises(ResponseError):
             parse_transcript({"text": "xy", "segments": [{"text": "x", "start": 0, "end": 1}]}, 2)
         bad = self.tmp / "invalid.wav"

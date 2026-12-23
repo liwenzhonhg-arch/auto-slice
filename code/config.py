@@ -47,6 +47,8 @@ DEFAULTS = {
     "asr_split_depth": 1,
     "asr_split_min_seconds": 8.0,
     "asr_allow_chunk_fallback": False,
+    "asr_timing_policy": "compatible",
+    "asr_save_raw": False,
     "host": "127.0.0.1",
     "port": 8000,
     "api_keys": [],
@@ -111,6 +113,10 @@ def load_config():
         raise ValueError("asr_split_min_seconds must be between 1 and 300")
     if type(cfg["asr_allow_chunk_fallback"]) is not bool:
         raise ValueError("asr_allow_chunk_fallback must be boolean")
+    if cfg["asr_timing_policy"] not in ("strict", "compatible", "estimate"):
+        raise ValueError("asr_timing_policy must be strict, compatible or estimate")
+    if type(cfg["asr_save_raw"]) is not bool:
+        raise ValueError("asr_save_raw must be boolean")
     if cfg["correction_mode"] not in ("standard", "fast", "off"):
         raise ValueError("correction_mode must be standard, fast or off")
     if cfg["correction_output"] not in ("full", "sparse"):
@@ -164,4 +170,5 @@ def inference_identity(task_base=False):
     """Non-secret settings that can change generated results."""
     cfg = _identity_cfg if task_base and _identity_cfg is not None else _cfg
     return {k: v for k, v in cfg.items() if k.startswith(("asr_", "llm_", "embedding_"))
-            and not k.endswith("_api_key") and not (k.endswith("_launch_sha256") and not v)}
+            and k != "asr_save_raw" and not k.endswith("_api_key")
+            and not (k.endswith("_launch_sha256") and not v)}

@@ -7,6 +7,7 @@ import shutil
 import subprocess
 import sys
 import time
+import uuid
 from collections import deque
 from dataclasses import replace
 from pathlib import Path
@@ -136,11 +137,14 @@ def local_checks(cfg=None):
         ok = materials.is_dir() and os.access(materials, os.R_OK | os.X_OK)
         rows.append(("ok" if ok else "warn", "素材目录", str(materials)))
         rows.append(("ok" if writable_directory(cfg["output"]) else "bad", "输出目录", cfg["output"]))
-    for path in (os.environ.get("FLASHRT_CONFIG", ""), os.environ.get("FLASHRT_CUSTOM_TERMS_FILE", ""),
-                 sys.executable):
+    for path in (os.environ.get("FLASHRT_CONFIG", ""), os.environ.get("FLASHRT_CUSTOM_TERMS_FILE", "")):
         if path and any(part.lower().startswith(("auto-slice-v1", "auto-slice-v2", "auto-slice-v3"))
                         for part in Path(path).parts):
             rows.append(("bad", "旧版配置", path))
+    for parent in Path(sys.executable).parents:
+        if (parent.name.lower() in ("auto-slice-v1", "auto-slice-v2", "auto-slice-v3")
+                and (parent / "code/step1_asr.py").is_file()):
+            rows.append(("bad", "旧版工作区", str(parent)))
     return rows
 
 
@@ -250,6 +254,8 @@ def probe_media(path):
     path = Path(path)
     if not path.is_file():
         raise ValueError("不是支持的媒体文件：" + str(path))
+    with path.open("rb"):
+        pass
     result = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
                              "format=duration:stream=codec_type:stream_disposition=attached_pic",
                              "-of", "json", str(path)], capture_output=True, text=True,
@@ -277,19 +283,27 @@ def scan_media(directory):
     if not directory.is_dir():
         return []
     rows = []
-    for path in sorted(directory.iterdir(), key=lambda p: p.name.casefold()):
-        if path.is_file() and path.suffix.lower() in MEDIA_EXTENSIONS:
+    def onerror(exc):
+        print("无法读取目录", exc.filename, exc.strerror)
+    for base, dirs, files in os.walk(directory, followlinks=False, onerror=onerror):
+        dirs[:] = sorted((d for d in dirs if not (Path(base) / d).is_symlink()), key=str.casefold)
+        for name in sorted(files, key=str.casefold):
+            path = Path(base) / name
+            if path.is_symlink() or path.suffix.lower() not in MEDIA_EXTENSIONS:
+                continue
             try:
-                rows.append(probe_media(path))
+                row = probe_media(path)
+                row["display"] = str(path.relative_to(directory))
+                rows.append(row)
             except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                print("跳过", path.name, str(exc))
+                print("无法读取媒体", path, str(exc))
     return rows
 
 
 def show_media(rows):
     for n, row in enumerate(rows, 1):
         duration = f'{row["duration"]:.1f} 秒' if row["duration"] is not None else "时长未知"
-        print(f'{n}. {Path(row["path"]).name}  {row["type"]}  {row["size"]/2**20:.1f} MiB  {duration}')
+        print(f'{n}. {row.get("display", Path(row["path"]).name)}  {row["type"]}  {row["size"]/2**20:.1f} MiB  {duration}')
 
 
 def numbers(value, count):
@@ -344,6 +358,49 @@ def select_media(cfg, mode):
             return [rows[n] for n in indexes]
         except (TypeError, ValueError):
             print("素材编号无效。")
+
+
+def asr_policy(default="compatible"):
+    choices = ("strict", "compatible", "estimate")
+    return choices[pick(["严格模式，要求有效词级对齐", "兼容模式，允许有效句级对齐",
+                         "允许分块时间戳估算，需人工复核"], choices.index(default) + 1)]
+
+
+def offer_trial(cfg, media):
+    long = [row for row in media if row["type"] == "音频" and (row["duration"] or 0) >= 600]
+    for row in long:
+        print(f'长音频 {row["path"]}  {row["duration"]:.1f} 秒')
+    if not long or not yes("本次仅选择其中一个长音频区间试运行？", False):
+        return media
+    row = long[pick([Path(r["path"]).name for r in long], 1)] if len(long) > 1 else long[0]
+    while True:
+        try:
+            start = float(ask("原音频起始秒数", 0))
+            duration = float(ask("试运行时长秒数", min(30, row["duration"] - start)))
+            if 0 <= start < row["duration"] and 0 < duration <= row["duration"] - start:
+                break
+        except (TypeError, ValueError):
+            pass
+        print("请输入音频范围内的有效秒数。")
+    if not yes("生成独立试运行音频？", True):
+        return media
+    folder = Path(cfg["output"]) / ".auto-slice-v4/cli-trials" / uuid.uuid4().hex
+    folder.mkdir(parents=True, mode=0o700)
+    target = folder / (Path(row["path"]).stem + "-试运行.wav")
+    try:
+        result = subprocess.run(["ffmpeg", "-v", "error", "-n", "-ss", str(start), "-i", row["path"],
+                                 "-t", str(duration), "-map", "0:a:0", "-vn", "-ac", "1", "-ar", "16000",
+                                 "-c:a", "pcm_s16le", str(target)], capture_output=True, text=True)
+        if result.returncode:
+            raise RuntimeError("试运行音频生成失败")
+        write_json(folder / "trial.json", {"source": row["path"], "start": start, "duration": duration})
+        print("试运行音频", target)
+        return [probe_media(target)]
+    except BaseException:
+        target.unlink(missing_ok=True)
+        (folder / "trial.json").unlink(missing_ok=True)
+        folder.rmdir()
+        raise
 
 
 def parameter_value(name, spec):
@@ -510,6 +567,9 @@ def slice_options(cfg):
         options["no_titles"] = True
     processing = {key: defaults[key] for key in
                   ("correction_mode", "correction_output", "correction_domain", "correction_batch_size")}
+    processing["asr_timing_policy"] = asr_policy(defaults["asr_timing_policy"])
+    processing["asr_allow_chunk_fallback"] = False
+    processing["asr_save_raw"] = yes("在本地保存原始 ASR 响应？内容可能包含隐私", False)
     if yes("调整文本纠错参数？", False):
         processing["correction_mode"] = ("standard", "fast", "off")[pick(
             ["standard", "fast", "off"], ("standard", "fast", "off").index(processing["correction_mode"]) + 1)]
@@ -574,7 +634,7 @@ def create_task(cfg, mode):
     while step < 3:
         try:
             if step == 0:
-                media = select_media(cfg, mode)
+                media = offer_trial(cfg, select_media(cfg, mode))
             elif step == 1:
                 snapshot = choose_models(cfg)
             else:
@@ -607,6 +667,14 @@ def summary(record):
         print("\n", Path(row["source"]).name, STATUS.get(row.get("status"), "未开始"), row["out"])
         if row.get("error"):
             print("失败原因", row["error"])
+        if row.get("status") in ("failed", "cancelled", "running") or record["status"] == "interrupted":
+            log = Path(spec["output_root"]) / ".auto-slice-v4/logs" / (row["id"] + ".log")
+            diagnostic = Path(row["out"]) / "_中间文件/asr_diagnostics.jsonl"
+            print("任务日志", log.resolve())
+            print("后台日志", (cli_tasks.run_directory(record["id"]) / "worker.log").resolve())
+            if diagnostic.exists():
+                print("ASR 诊断", diagnostic.resolve())
+            print("菜单 4/5 可查看日志，菜单 6 可恢复，菜单 8 可独立诊断。")
         model_stats = row.get("model_stats") or {}
         if "load_seconds" in model_stats:
             print(f'模型加载 {model_stats["load_seconds"]:.1f} 秒，加载 {model_stats.get("loads", 0)} 次')
@@ -778,8 +846,48 @@ def run_menu(cfg, history=False):
             print("任务操作失败", exc)
 
 
+def recovery_output(old_output, timing, snapshot):
+    from state import digest_data
+    old = Path(old_output)
+    suffix = digest_data({"timing": timing, "snapshot": snapshot})[:8]
+    return str(old.with_name(old.name + "-v431-" + suffix))
+
+
+def recover_from_output(cfg):
+    from asr_recovery import is_baseline_output
+    old_output = path_input(ask("旧任务输出目录"))
+    if not is_baseline_output(old_output):
+        raise ValueError("该目录不是可识别的 V4.3 失败输出")
+    work = old_output / "_中间文件"
+    state = json.loads((work / "job_state.json").read_text(encoding="utf-8"))["identity"]
+    opts = json.loads((work / "options.json").read_text(encoding="utf-8"))
+    media = probe_media(path_input(ask("原始素材绝对路径")))
+    snapshot = choose_models(cfg)
+    timing = asr_policy()
+    options = {k: opts[k] for k in ("chapter_mode", "target", "timestamps_only", "descriptions",
+                                    "no_descriptions", "no_titles") if k in opts}
+    options["no_subtitles"] = not opts.get("subtitles", True)
+    import config as app_config
+    processing = {k: app_config._cfg[k] for k in ("correction_mode", "correction_output", "correction_domain", "correction_batch_size")}
+    stage = state.get("stages", {}).get("3", {})
+    for key, field in (("mode", "correction_mode"), ("output", "correction_output"),
+                       ("domain", "correction_domain"), ("batch_size", "correction_batch_size")):
+        if key in stage:
+            processing[field] = stage[key]
+    processing.update(asr_timing_policy=timing, asr_allow_chunk_fallback=False, asr_save_raw=False)
+    source = media["path"]
+    spec = cli_tasks.TaskSpec("single", [source], str(old_output.parent), snapshot, options, processing,
+                              {source: str(old_output)})
+    output = recovery_output(old_output, timing, snapshot)
+    print("新输出目录", output, "，旧目录保持不变。")
+    prepare_and_launch(spec, [media], cfg, [output], retry=True)
+
+
 def retry_menu(cfg):
     try:
+        if pick(["从任务历史恢复", "从 V4.3 旧输出目录恢复"], 1) == 1:
+            recover_from_output(cfg)
+            return
         record = select_run(retry_only=True)
         rows = cli_tasks.task_states(record)
         eligible = [i for i, r in enumerate(rows)
@@ -802,11 +910,49 @@ def retry_menu(cfg):
         old = cli_tasks.TaskSpec.from_document(record["spec"])
         snapshot = client_for(cfg).validate(snapshot=old.snapshot)
         sources = [rows[i]["source"] for i in chosen]
-        spec = replace(old, mode="single" if len(sources) == 1 else "batch", sources=sources, snapshot=snapshot)
+        timing = asr_policy(old.processing.get("asr_timing_policy", "compatible"))
+        processing = dict(old.processing, asr_timing_policy=timing, asr_allow_chunk_fallback=False)
+        from asr_recovery import is_baseline_output
+        reuse, outputs = {}, []
+        for i in chosen:
+            prior = record["outputs"][i]
+            if is_baseline_output(prior) or timing != old.processing.get("asr_timing_policy", "compatible"):
+                reuse[rows[i]["source"]] = prior
+                outputs.append(recovery_output(prior, timing, snapshot))
+            else:
+                outputs.append(prior)
+        if reuse:
+            print("将校验旧分段并写入新的输出目录，保留原结果。")
+        spec = replace(old, mode="single" if len(sources) == 1 else "batch", sources=sources,
+                       snapshot=snapshot, processing=processing, reuse_sources=reuse)
         media = [probe_media(p) for p in sources]
-        prepare_and_launch(spec, media, cfg, [record["outputs"][i] for i in chosen], retry=True)
+        prepare_and_launch(spec, media, cfg, outputs, retry=True)
     except Back:
         return
+
+
+def interactive_probe(cfg):
+    from . import asr_probe
+    client = client_for(cfg)
+    models = [m for m in client.catalog() if m["role"] == "asr"]
+    if not models:
+        raise ValueError("管理器没有注册 ASR 模型")
+    audio = path_input(ask("音频绝对路径"))
+    start = ask("起始秒数", 0)
+    duration = ask("测试时长秒数，最多 120", 20)
+    variants = []
+    while True:
+        model = models[pick([f'{m["model_id"]}  {m["revision"]}  ({m["id"]})' for m in models], 1)]
+        params = {}
+        if model.get("parameters") and not yes("使用该模型的默认参数？", True):
+            params = {k: parameter_value(k, v) for k, v in model["parameters"].items()}
+        variants += ["--variant", model["id"] + "=" + json.dumps(params, ensure_ascii=False)]
+        if not yes("继续添加对比模型或精度？", False):
+            break
+    args = ["--audio", str(audio), "--start", str(start), "--duration", str(duration), *variants]
+    if yes("保存原始响应？内容可能包含隐私", False):
+        args.append("--raw-response")
+    return asr_probe.run(asr_probe.parser().parse_args(args), cfg)
 
 
 def interactive():
@@ -827,7 +973,7 @@ def interactive():
                 manager = "离线"
             active = [r for r in cli_tasks.list_runs() if r["status"] in ("queued", "running")]
             print("\n================================================")
-            print("         AUTO-SLICE V4.3 | K3 AGENT")
+            print("         AUTO-SLICE V4.3.1 | K3 AGENT")
             print("================================================")
             print("模型管理器：" + manager)
             print("运行环境：" + ("正常" if all(s != "bad" for s, _, _ in local_checks(cfg)) else "需要检查"))
@@ -841,7 +987,7 @@ def interactive():
             print("当前任务：", count)
             print("\n1. 新建单视频任务\n2. 新建批量任务\n3. 模型管理与配置预设")
             print("4. 查看任务队列及进度\n5. 查看历史任务和输出结果")
-            print("6. 恢复失败或取消的任务\n7. 系统环境检查\n0. 退出")
+            print("6. 恢复失败或取消的任务\n7. 系统环境检查\n8. ASR 独立诊断\n0. 退出")
             choice = input("请选择操作：").strip()
             if choice == "0":
                 print("退出 CLI。" + ("后台任务继续运行。" if active else ""))
@@ -857,6 +1003,8 @@ def interactive():
                 retry_menu(cfg)
             elif choice == "7":
                 doctor(cfg)
+            elif choice == "8":
+                interactive_probe(cfg)
             else:
                 print("请输入菜单中的编号。")
         except Back:
@@ -873,6 +1021,8 @@ def main(argv=None):
     sub = parser.add_subparsers(dest="action", required=True)
     sub.add_parser("start")
     sub.add_parser("doctor")
+    from . import asr_probe
+    asr_probe.add_arguments(sub.add_parser("diagnose-asr"))
     p = sub.add_parser("setup")
     p.add_argument("--non-interactive", action="store_true")
     p.add_argument("--force", action="store_true")
@@ -887,6 +1037,8 @@ def main(argv=None):
         return setup(args)
     if args.action == "doctor":
         return doctor()
+    if args.action == "diagnose-asr":
+        return asr_probe.run(args, read_config())
     return interactive()
 
 
