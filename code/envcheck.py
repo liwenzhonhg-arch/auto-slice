@@ -28,6 +28,18 @@ def check_model(kind):
     except FlashRTError as exc:
         return "bad", kind, str(exc) + "; check the host FlashCLI service"
 
+def check_processing():
+    """Check the dependencies used by the scheduled video pipeline."""
+    results = [("ok" if sys.version_info >= (3, 11) else "bad", "Python", sys.version.split()[0])]
+    for tool in ("ffmpeg", "ffprobe"):
+        ok = bool(shutil.which(tool))
+        results.append(("ok" if ok else "bad", tool, "available" if ok else "not found"))
+    if shutil.which("ffmpeg"):
+        result = _run(["ffmpeg", "-hide_banner", "-encoders"])
+        ok = bool(result and result.returncode == 0 and "libx264" in result.stdout)
+        results.append(("ok" if ok else "bad", "libx264", "available" if ok else "not available"))
+    return results
+
 def check_all(models=("asr", "llm", "embedding")):
     results = [("ok" if sys.version_info >= (3, 11) else "bad", "Python", sys.version.split()[0])]
     for module in ("fastapi", "uvicorn", "PIL"):

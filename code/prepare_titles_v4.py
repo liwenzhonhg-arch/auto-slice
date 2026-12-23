@@ -12,7 +12,7 @@ from titles import make_title
 def main(work, out):
     work, out = Path(work), Path(out)
     options = json.loads((work / "options.json").read_text(encoding="utf-8"))
-    if options.get("timestamps_only"):
+    if options.get("timestamps_only") or options.get("no_titles"):
         return
     chapters = json.loads((work / "chapters.json").read_text(encoding="utf-8"))["chapters"]
     missing = []
@@ -25,9 +25,10 @@ def main(work, out):
         status, _, message = envcheck.check_model("llm")
         if status == "bad":
             raise RuntimeError(message)
-    for chapter, path in missing:
-        write_text(path, make_title(chapter) + "\n")
-        print("标题完成", chapter["idx"], flush=True)
+    for index, (chapter, path) in enumerate(missing, 1):
+        source = dict(chapter, summary=chapter.get("title_source") or chapter["summary"])
+        write_text(path, make_title(source) + "\n")
+        print(f"标题进度 {index}/{len(missing)}", flush=True)
 
 
 if __name__ == "__main__":

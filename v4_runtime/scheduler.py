@@ -8,6 +8,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections import deque
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -215,6 +216,11 @@ def normalize(source, explicit_out, args, run, config, default_snapshot, resolve
                "descriptions": bool(args.descriptions or job.get("descriptions")),
                "subtitles": not (args.no_subtitles or job.get("no_subtitles", False)),
                "source_name": job.get("source_name") or source.name, "source_id": job.get("source_id") or None}
+    for key in ("no_descriptions", "no_titles"):
+        if key in job and type(job[key]) is not bool:
+            raise ValueError(key + " must be boolean")
+        if job.get(key):
+            options[key] = True
     verify_task_weights(snapshot_models, options, config._cfg["correction_mode"])
     out = explicit_out or job.get("out")
     out = Path(out).expanduser().resolve() if out else None
@@ -225,24 +231,28 @@ def normalize(source, explicit_out, args, run, config, default_snapshot, resolve
     if explicit_models:
         task_identity["model_snapshot"] = snapshot_models
     tid = digest_data(task_identity)[:20]
-    return {"id": tid, "source": str(source), "out": str(out) if out else None,
+    spec = {"id": tid, "source": str(source), "out": str(out) if out else None,
             "source_snapshot": snapshot, "video_sha256": identity["video_sha256"],
             "media_type": detected,
             "identity_sha256": digest_data(identity), "target": target, "chapter_mode": mode,
             "timestamps_only": options["timestamps_only"], "descriptions": options["descriptions"],
             "no_subtitles": not options["subtitles"], "source_name": options["source_name"],
             "source_id": options["source_id"], "model_snapshot": snapshot_models}
+    spec.update({key: True for key in ("no_descriptions", "no_titles") if options.get(key)})
+    return spec
 
 
 def job_file(task, meta):
     path = meta / "jobs" / (task["id"] + ".json")
-    write_json(path, {"video": task["source"], "out": task["out"], "target": task["target"],
+    job = {"video": task["source"], "out": task["out"], "target": task["target"],
                       "source_snapshot": task["source_snapshot"], "video_sha256": task["video_sha256"],
                       "media_type": task["media_type"],
                       "chapter_mode": task["chapter_mode"], "timestamps_only": task["timestamps_only"],
                       "descriptions": task["descriptions"], "no_subtitles": task["no_subtitles"],
                       "source_name": task["source_name"], "source_id": task["source_id"],
-                      "model_snapshot": task["model_snapshot"]})
+           "model_snapshot": task["model_snapshot"]}
+    job.update({key: True for key in ("no_descriptions", "no_titles") if task.get(key)})
+    write_json(path, job)
     return path
 
 
@@ -276,10 +286,10 @@ def needed_role(task, phase, run, config):
         from cache_v4 import verified_embedding
         if not verified_embedding(work):
             return "embedding"
-    if phase == "describe" and not valid(4) and nonempty("body_fixed.jsonl") and (
+    if phase == "describe" and not task.get("no_descriptions") and not valid(4) and nonempty("body_fixed.jsonl") and (
             not task["timestamps_only"] or task["descriptions"]):
         return "llm"
-    if phase == "titles" and not task["timestamps_only"]:
+    if phase == "titles" and not task["timestamps_only"] and not task.get("no_titles"):
         from step5_export import safe
         chapters = read(work / "chapters.json")["chapters"]
         for c in chapters:
@@ -319,9 +329,11 @@ def preview_decision(task, phase, run, config):
     if phase == "describe":
         if valid(4):
             return "cached"
+        if task.get("no_descriptions"):
+            return "local"
         return "model" if not task["timestamps_only"] or task["descriptions"] else "local"
     if phase == "titles":
-        if task["timestamps_only"]:
+        if task["timestamps_only"] or task.get("no_titles"):
             return "local"
         if same and (work / "chapters.json").is_file():
             try:
@@ -402,10 +414,27 @@ def stop_child(proc):
         proc.wait()
 
 
-def execute(command, env, logfile, cancelled, root_lock, active_path):
+def output_progress(phase, line):
+    labels = {"asr": "进度", "correction": "纠错进度", "describe": "章节进度",
+              "titles": "标题进度", "export": "视频进度"}
+    label = labels.get(phase)
+    text = line.strip()
+    if label:
+        match = re.match(re.escape(label) + r"\s+(\d+)/(\d+)", text)
+        if match:
+            completed, total = map(int, match.groups())
+            if 0 <= completed <= total and total:
+                return {"event": "progress", "completed": completed, "total": total}
+    if "已完成，跳过" in text:
+        return {"event": "cache"}
+    return None
+
+
+def execute(command, env, logfile, cancelled, root_lock, active_path, on_output=None):
     logfile.parent.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
     peak = cpu = None
+    recent = deque(maxlen=60)
     try:
         import resource
         before = resource.getrusage(resource.RUSAGE_CHILDREN)
@@ -429,6 +458,13 @@ def execute(command, env, logfile, cancelled, root_lock, active_path):
             for line in proc.stdout:
                 log.write(line)
                 print(line, end="", flush=True)
+                if line.strip():
+                    recent.append(line.strip())
+                if on_output:
+                    try:
+                        on_output(line)
+                    except OSError:
+                        pass
 
         reader = threading.Thread(target=copy_output, daemon=True)
         reader.start()
@@ -455,8 +491,15 @@ def execute(command, env, logfile, cancelled, root_lock, active_path):
     if child_cpu_start is not None:
         after = resource.getrusage(resource.RUSAGE_CHILDREN)
         cpu = max(0, after.ru_utime + after.ru_stime - child_cpu_start)
-    return {"status": "done" if rc == 0 else "failed", "exit_code": rc,
-            "seconds": time.monotonic()-started, "peak_rss_bytes": peak, "cpu_seconds": cpu}
+    result = {"status": "done" if rc == 0 else "failed", "exit_code": rc,
+              "seconds": time.monotonic()-started, "peak_rss_bytes": peak, "cpu_seconds": cpu}
+    if rc:
+        for line in reversed(recent):
+            if (re.match(r"^(?:[\w.]+(?:Error|Exception):|错误：|失败：)", line)
+                    and not re.search(r"Stage \S+ exited with code", line)):
+                result["error"] = line[:500]
+                break
+    return result
 
 
 class Scheduler:
@@ -574,6 +617,16 @@ class Scheduler:
                 scope = digest_data({"task": tid, "phase": phase})[:20] if snapshot.get("stages") else tid
                 self.scope_tasks[scope] = tid
                 self.progress(task, phase, model)
+                detail_path = self.meta / "progress" / (tid + ".json")
+                def detail(event):
+                    write_json(detail_path, dict(event, phase=phase, updated_at=time.time()))
+
+                def observe(line):
+                    event = output_progress(phase, line)
+                    if event:
+                        detail(event)
+
+                detail({"event": "waiting_model" if role else "processing"})
                 if role:
                     self.lease()
                 if self.leased and scope not in self.bound:
@@ -590,6 +643,8 @@ class Scheduler:
                         self.client.activate(role, scope, activation_timeout)
                         row["activation_seconds"] = time.monotonic() - activation_start
                         row["model"] = model
+                        self.save(task)
+                        detail({"event": "processing"})
                     except ManagerClientError as exc:
                         activation_errors[key] = str(exc)
                         raise
@@ -601,7 +656,7 @@ class Scheduler:
                     env.update(FLASHRT_METRICS_PATH=str(work_dir(task) / "metrics.jsonl"), FLASHRT_STAGE="5")
                 print(f"[{tid}] {phase}", flush=True)
                 result = execute(command_for(phase, jf, task), env, self.meta / "logs" / (tid + ".log"),
-                                 lambda: self.cancelled(task), self.root_lock, self.meta / "active_child.json")
+                                 lambda: self.cancelled(task), self.root_lock, self.meta / "active_child.json", observe)
                 check_snapshot(task["source"], task["source_snapshot"])
                 row.update(result)
                 if result["status"] == "cancelled":
@@ -609,6 +664,8 @@ class Scheduler:
                 elif result["status"] == "failed":
                     task["status"] = "failed"
                     task["error"] = f"{phase} exited with code {result['exit_code']}"
+                    if result.get("error"):
+                        task["error"] += ": " + result["error"]
                 elif phase == "export":
                     task["status"] = "completed"
                     task.pop("error", None)
@@ -721,7 +778,7 @@ def run_command(args):
         default_snapshot = resolve_models(PresetStore().load(args.preset))
     else:
         default_snapshot = client.validate()
-    checks = run.envcheck.check_all(models=())
+    checks = run.envcheck.check_processing()
     bad = [(name, message) for status, name, message in checks if status == "bad"]
     if bad:
         raise RuntimeError("Application checks failed: " + str(bad))

@@ -85,9 +85,9 @@ def verify_task_weights(snapshot, options, correction_mode):
     phases = ["asr", "plan"]
     if correction_mode != "off":
         phases.append("correction")
-    if not options["timestamps_only"] or options["descriptions"]:
+    if not options.get("no_descriptions") and (not options["timestamps_only"] or options["descriptions"]):
         phases.append("describe")
-    if not options["timestamps_only"]:
+    if not options["timestamps_only"] and not options.get("no_titles"):
         phases.append("titles")
     for phase in phases:
         model = model_for_phase(snapshot, phase)
@@ -145,9 +145,10 @@ def preview_template(snapshot, mode, options, correction_mode):
     def decision(task, phase):
         if phase == "correction" and correction_mode == "off":
             return "local"
-        if phase == "describe" and options["timestamps_only"] and not options["descriptions"]:
+        if phase == "describe" and (options.get("no_descriptions") or
+                                    options["timestamps_only"] and not options["descriptions"]):
             return "local"
-        if phase == "titles" and options["timestamps_only"]:
+        if phase == "titles" and (options["timestamps_only"] or options.get("no_titles")):
             return "local"
         return "model" if phase in PHASE_ROLE else "local"
     result = preview_plan([{"id": "template", "source": None, "model_snapshot": snapshot}], mode, decision)

@@ -62,6 +62,8 @@ def stage_outputs(work, number, video, out):
         names = ["timestamps.csv", "timestamps.json", "transcript.txt", "review_report.md"]
         if options.get("subtitles", True):
             names.append("subtitles.srt")
+        if options.get("descriptions") and not options.get("no_descriptions"):
+            names.append("chapter_descriptions.md")
         return [out / name for name in names]
     chapters = load_json(work / "chapters.json")["chapters"]
     files = [out / "复核报告.md"]
@@ -69,7 +71,14 @@ def stage_outputs(work, number, video, out):
         from step5_export import safe
         stem = f"{c['idx']:02d}_{safe(c['title'])}"
         folder = out / stem
-        files.extend(folder / (stem + suffix) for suffix in (".mp4", ".srt", "_标题.txt", "_导读.txt"))
+        suffixes = [".mp4"]
+        if options.get("subtitles", True):
+            suffixes.append(".srt")
+        if not options.get("no_titles"):
+            suffixes.append("_标题.txt")
+        if not options.get("no_descriptions"):
+            suffixes.append("_导读.txt")
+        files.extend(folder / (stem + suffix) for suffix in suffixes)
     return files
 
 def hashes(paths):
@@ -365,6 +374,9 @@ def main(argv=None):
                       "subtitles": not (args.no_subtitles or job.get("no_subtitles", False)),
                       "source_name": job.get("source_name") or video.name,
                       "source_id": job.get("source_id") or None}
+    for key in ("no_descriptions", "no_titles"):
+        if job.get(key):
+            output_options[key] = True
     out = out or video.parent / ("输出_" + video.stem)
     work = out / "_中间文件"
     state_path = work / "job_state.json"
@@ -484,7 +496,8 @@ def main(argv=None):
                     if args.chapter_phase == "plan":
                         status = "done"
                         break
-                    describe = not output_options["timestamps_only"] or output_options["descriptions"]
+                    describe = not output_options.get("no_descriptions") and (
+                        not output_options["timestamps_only"] or output_options["descriptions"])
                     if describe and not no_speech:
                         check_models(("llm",))
                     execute(cmd + ["describe" if describe else "plain"], "4-describe")

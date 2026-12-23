@@ -1,4 +1,16 @@
-# Auto-Slice V4.2 测试报告
+# Auto-Slice 测试报告
+
+## V4.3 CLI 工作台
+
+基于 V4.2.1 提交 `9be1b4de6c90465c3e3f1e7dadb18f0e3d542c62`。在 WSL x86_64 中使用官方 Debian 13 Slim 根文件系统，通过独立 PID 和挂载命名空间及 chroot 运行 Python 3.13.5、FFmpeg/ffprobe 7.1.6。Docker 守护进程未运行，未使用 Docker 执行本轮测试。
+
+全量 `bash bin/test_v4.sh` 的验证快照发现 81 项，普通用户通过 77 项，4 项 root 专项跳过。另以 root 运行 `test_container_runtime.py`，5 项全部通过。最终补充的宿主机入口、首次配置检查和计划展示变更由 CLI 专项复测覆盖。
+
+CLI 专项在 root 下发现 13 项，通过 8 项，5 项普通用户集成测试跳过。在普通用户下发现 13 项，通过 12 项，1 项 root 专项跳过。覆盖交互菜单、中文路径、动态模型和参数、预设、计划确认、真实 FFmpeg 输出、批量缓存、失败重试、取消、工作进程异常恢复及降权启动。模型服务使用模拟进程或模拟 HTTP 管理器。
+
+K3 riscv64、实际 Docker 网络、真实 FlashRT 模型、推理质量及性能尚未验证。现场验收步骤见 [CLI 使用指南](docs/CLI_AGENT.md)。
+
+## V4.2 容器 root 兼容修复
 
 ## 容器 root 兼容修复
 

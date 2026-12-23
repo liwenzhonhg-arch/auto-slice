@@ -61,6 +61,8 @@ def main(video, work, outdir):
     work, outdir = Path(work), Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
     ch = json.loads((work / "chapters.json").read_text(encoding="utf-8"))
+    options_path = work / "options.json"
+    options = json.loads(options_path.read_text(encoding="utf-8")) if options_path.exists() else {}
     chapters, notes = ch["chapters"], ch["refine_notes"]
     S = [json.loads(l) for l in (work / "body_fixed.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     rep = ["# 切片复核报告", "", f"源视频：{Path(video).name}", f"章节数：{len(chapters)}", ""]
@@ -79,16 +81,20 @@ def main(video, work, outdir):
         else:
             seg = [s for s in S if c["start_id"] <= s["id"] <= c["end_id"]]
         # 字幕和标题是给人工复核修改的：已存在(可能被人改过)就不覆盖
-        if not (cdir / f"{stem}.srt").exists():
+        if options.get("subtitles", True) and not (cdir / f"{stem}.srt").exists():
             (cdir / f"{stem}.srt").write_text(make_srt(seg, c["start"], c["end"]), encoding="utf-8")
-        if not (cdir / f"{stem}_标题.txt").exists():
+        if not options.get("no_titles") and not (cdir / f"{stem}_标题.txt").exists():
             from titles import make_title
-            (cdir / f"{stem}_标题.txt").write_text(make_title(c) + NL, encoding="utf-8")
+            source = dict(c, summary=c.get("title_source") or c["summary"])
+            (cdir / f"{stem}_标题.txt").write_text(make_title(source) + NL, encoding="utf-8")
         summary_file = cdir / f"{stem}_导读.txt"
-        if not summary_file.exists():
+        if not options.get("no_descriptions") and not summary_file.exists():
             summary_file.write_text(f"{c['title']}{NL}{NL}{c['summary']}{NL}{NL}原视频时间：{tm(c['start'])} - {tm(c['end'])}{NL}", encoding="utf-8")
         rep += [f"## 第{c['idx']}章 {c['title']}", f"- 原视频时间：{tm(c['start'])} – {tm(c['end'])}（{dur / 60:.1f} 分钟）",
-                f"- 文件夹：{stem}", f"- 导读：{c['summary']}", ""]
+                f"- 文件夹：{stem}"]
+        if not options.get("no_descriptions"):
+            rep.append(f"- 导读：{c['summary']}")
+        rep.append("")
     rep += ["## 切点复核（切点依据：模型判断话题切换 + 真实停顿时长校验）", ""]
     # 只列实际成为章节起点的切点（被合并掉的候选切点不列）
     for c in chapters[1:]:
@@ -101,7 +107,7 @@ def main(video, work, outdir):
     rep += ["", "## 字幕说明", "字幕来自语音识别，经程序自动纠错（改动见 work/corrections.txt）。专业术语仍可能有错字，上线前请抽查。", ""]
     (outdir / "复核报告.md").write_text(NL.join(rep), encoding="utf-8")
     record("subtitle_export", chapters=len(chapters), elapsed_seconds=time.monotonic()-text_started)
-    print(f"文字稿已完成：{len(chapters)} 章的 字幕、标题、导读 和 复核报告 都已生成，可以先去检查修改；视频还在继续切，切完才能做竖屏成片。", flush=True)
+    print(f"文字文件已完成：{len(chapters)} 章，视频导出中。", flush=True)
 
     # ---- 第二阶段：切视频(慢) ----
     src = Path(video)

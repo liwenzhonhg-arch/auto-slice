@@ -44,6 +44,13 @@ def main(media, work, output):
     write_text(output / "transcript.txt", "\n".join(s["text"] for s in sentences) + "\n")
     if options.get("subtitles", True):
         write_text(output / "subtitles.srt", make_srt(sentences, 0, plan["total"]))
+    if options.get("descriptions") and not options.get("no_descriptions"):
+        guides = ["# 章节导读", ""]
+        for chapter in info["chapters"]:
+            guides += [f'## {chapter["idx"]}. {chapter["title"]}',
+                       f'{chapter["start"]:.3f}–{chapter["end"]:.3f} 秒', "",
+                       chapter["summary"], ""]
+        write_text(output / "chapter_descriptions.md", "\n".join(guides))
     report = ["# 时间戳人工复核", "", f"素材：{source_name}", f"素材 ID：{source_id}",
               "时间轴为所选音轨解码后的起点；原视频存在音轨偏移、剪辑或变速时需先校准。", ""]
     for row in rows:

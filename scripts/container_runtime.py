@@ -119,6 +119,18 @@ def prepare_environment(purpose, entry, existing=False):
             keep = key == "AUTOSLICE_PYTHON" or (purpose == "test" and key == "AUTOSLICE_TEST_V3_ROOT")
             if not keep and key.startswith(("FLASHRT_", "AUTOSLICE_", "SMARTSLICE_")):
                 del env[key]
+    elif purpose == "cli":
+        cli = base / "cli"
+        if not existing:
+            safe_directory(cli, entry, private=True)
+            safe_directory(base / "presets", entry, private=True)
+        env.setdefault("AUTOSLICE_CLI_CONFIG", str(cli / "config.json"))
+        env.setdefault("AUTOSLICE_CLI_STATE", str(cli / "runs"))
+        env.setdefault("AUTOSLICE_PRESET_DIR", str(base / "presets"))
+        if not existing and env.get("AUTOSLICE_MANAGER_TOKEN_FILE"):
+            token = Path(env["AUTOSLICE_MANAGER_TOKEN_FILE"]).expanduser().absolute()
+            if not readable_as(token, entry):
+                env["AUTOSLICE_MANAGER_TOKEN_FILE"] = str(private_copy(token, base / "private/manager.token", entry))
     else:
         env.setdefault("AUTOSLICE_GUI_STATE", str(base / "gui"))
         env.setdefault("AUTOSLICE_PRESET_DIR", str(base / "presets"))
@@ -171,7 +183,7 @@ def run_as_container_user(purpose, command, existing=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--purpose", choices=("production", "demo", "test"), required=True)
+    parser.add_argument("--purpose", choices=("production", "cli", "demo", "test"), required=True)
     parser.add_argument("--existing", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()

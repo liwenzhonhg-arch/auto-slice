@@ -1,8 +1,20 @@
-# Auto-Slice V4.2
+# Auto-Slice V4.3
+
+V4.3 增加面向 K3 的中文终端工作台。它复用 V4 调度器、模型管理器和缓存，支持单视频、批量任务、模型预设、计划确认、进度、取消与恢复。V4.2 GUI 和 HTTP 接口继续保留。
+
+首次配置和 K3 容器更新见 [CLI 使用指南](docs/CLI_AGENT.md)。配置完成后，在容器内运行
+
+~~~bash
+bash bin/start_cli.sh
+~~~
+
+环境检查使用 `bash bin/doctor_cli.sh`。测试范围见 [TEST_REPORT.md](TEST_REPORT.md)。
+
+## V4.2 Linux 工作台
 
 V4.2 提供离线中文 Web 工作台。可上传或选择素材、配置各阶段模型、预览执行计划、查看队列和结果。工作台沿用 V4.1 的模型管理器和调度器。
 
-Linux 启动、容器网络、鉴权及桌面入口见 [Linux 工作台指南](docs/LINUX_GUI.md)。界面与 API 的实现见 [ARCHITECTURE.md](ARCHITECTURE.md)，验证范围见 [TEST_REPORT.md](TEST_REPORT.md)。K3 实机验收尚未完成。
+Linux 启动、容器网络、鉴权及桌面入口见 [Linux 工作台指南](docs/LINUX_GUI.md)。界面与 API 的实现见 [ARCHITECTURE.md](ARCHITECTURE.md)，验证范围见 [TEST_REPORT.md](TEST_REPORT.md)。V4.3 的 K3 实机验收尚未完成。
 
 容器 root 可直接启动脚本。脚本会创建或复用普通用户并降权。Demo 在容器内使用模拟模型，Production 连接宿主机已启动的 Model Manager。
 

@@ -150,6 +150,9 @@ def make_plan(work):
 
 def describe_plan(work, generate=True):
     work = Path(work)
+    options_path = work / "options.json"
+    options = json.loads(options_path.read_text(encoding="utf-8")) if options_path.exists() else {}
+    title_only = options.get("no_descriptions") and not options.get("no_titles")
     S = [json.loads(l) for l in (work / "body_fixed.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     plan = json.loads((work / "chapter_plan.json").read_text(encoding="utf-8"))
     starts, notes, total = plan["starts"], plan["notes"], plan["total"]
@@ -185,7 +188,9 @@ def describe_plan(work, generate=True):
                     write_json(cache, {"title": title, "summary": summary})
             chapters.append({"idx": n+1, "title": title, "summary": summary,
                              "start_id": seg[0]["id"] if seg else 0, "end_id": seg[-1]["id"] if seg else -1,
-                             "start": a, "end": b})
+                             "start": a, "end": b,
+                             **({"title_source": text[:300]} if title_only else {})})
+            print(f"章节进度 {n + 1}/{len(edges) - 1}", flush=True)
         write_json(work / "chapters.json", {"chapters": chapters, "refine_notes": notes, "cuts": cuts})
         return
     if not starts or starts[0] != 0 or any(a >= b for a, b in zip(starts, starts[1:])) or starts[-1] >= len(S):
@@ -210,7 +215,9 @@ def describe_plan(work, generate=True):
             write_json(cache, {"title": title, "summary": summary})
         chapters.append({"idx": n + 1, "title": title, "summary": summary,
                          "start_id": seg[0]["id"], "end_id": seg[-1]["id"],
-                         "start": seg[0]["start"], "end": seg[-1]["end"]})
+                         "start": seg[0]["start"], "end": seg[-1]["end"],
+                         **({"title_source": text[:300]} if title_only else {})})
+        print(f"章节进度 {n + 1}/{len(starts)}", flush=True)
         print(f"第{n + 1}章 {tm(seg[0]['start'])}-{tm(seg[-1]['end'])} {title}", flush=True)
     # 整场视频都要覆盖：第一章从 0 秒开始，最后一章到视频结束
     chapters[0]["start"] = 0.0
