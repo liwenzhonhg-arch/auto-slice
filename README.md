@@ -1,4 +1,4 @@
-# Auto-Slice V4.3.1
+# Auto-Slice V4.4
 
 V4.3.1 增加 ASR 时间戳分级容错、有限诊断、旧任务部分缓存校验恢复和独立短音频诊断。默认兼容模式允许使用经过验证的句级时间戳，分块估算须显式选择。K3 异常原始响应尚未取得，真实故障仍需现场验证。
 
@@ -26,6 +26,10 @@ V4.4 增加全局命令安装和宿主机 Model Manager 用户服务，见 [V4.4
 
 LLM 固定 Prompt 的 HTTP、streaming、冷启动和热模型测量方法见 [V4.4 LLM 性能诊断](docs/V4.4_LLM_BENCHMARK.md)。
 
+纠错批量、长章节摘要压缩和双模型驻留配置见 [V4.4 部署与日常启动](docs/V4.4_DEPLOYMENT.md)。
+
+源码审计与当前性能证据边界见 [V4.4 源码审计](docs/V4.4_SOURCE_AUDIT.md)，测试范围和结果见 [V4.4 测试报告](docs/V4.4_TEST_REPORT.md)。
+
 ~~~bash
 cd /workspace/apps/auto-slice-v4.2
 export AUTOSLICE_PYTHON=/workspace/venvs/auto-slice-v4.2/bin/python
@@ -41,8 +45,9 @@ V4 在 V3 的处理算法上增加宿主机模型管理和批量调度。项目�
 ## 功能
 
 - 单视频优先完成当前任务。批量模式先完成全部预处理，再按 ASR、纠错、向量规划、导读和标题、导出分组运行。
-- 模型由宿主机普通用户启动。管理器验证 HTTP 模型 ID，串行切换并等待受管进程组退出。
-- 沿用 V3 的纠错提示词、standard/fast/off、full/sparse、分章算法、字幕、视频和竖屏导出。音频仍自动进入时间戳模式。
+- 模型由宿主机普通用户启动。管理器默认串行切换并等待受管进程组退出；配置保守峰值估算和系统内存预留后可启用双模型驻留。
+- 纠错支持 standard/optimized/fast/off、full/sparse 和固定/自适应批量。optimized 只提交局部替换并验证原文片段，响应不合规时回退到 standard。
+- 沿用 V3 的分章算法、字幕、视频和竖屏导出。音频仍自动进入时间戳模式。
 - 任务状态、阶段记录、取消、重试和缓存保存在输出根目录的 `.auto-slice-v4` 中。每个任务的结果目录包含 V3 产物和 `task_metrics_v4.json`。
 - 创建任务时可选择模型和参数，按阶段覆盖默认模型。执行前可预览计划并保存预设。
 - V3 没有独立翻译步骤。V4 未新增翻译模型或业务提示词。
@@ -78,7 +83,7 @@ V4 任务启动前会校验计划使用的模型权重。为每个模型填写 `
 
 需要注册多个模型时，将 [config/model-registry.example.json](config/model-registry.example.json) 的 `model_registry` 对象合并到宿主机 `manager.json`。示例路径、哈希、模型 ID、版本和 FlashCLI 参数都需要按现场替换。每个注册项声明 `role`、`model_id`、`revision`、`weights` 和固定 `argv`，并复用该角色的监听地址。修改配置后按原方式停止并重新启动管理器。
 
-`parameters` 只列出该模型实际支持的参数。`flag` 将校验后的值作为独立参数传给宿主机进程，`app` 设置 V3 已支持的应用参数。数值范围和字符串选项由宿主配置声明。布尔启动参数以 `true` 或 `false` 作为独立值传入。请先用现场的 `flashcli serve --help` 核对参数名称和格式。容器无法传入命令或模型文件路径。
+`parameters` 只列出该模型实际支持的参数。`flag` 将校验后的值作为独立参数传给宿主机进程，`app` 设置 V3 已支持的应用参数。数值范围和字符串选项由宿主配置声明。布尔 flag 默认以 `true` 或 `false` 作为独立值传入；`switch: true` 表示布尔开关仅在启用时追加 flag。请先用现场的 `flashcli serve --help` 核对参数名称和格式。容器无法传入命令或模型文件路径。
 
 启动时先核对模型列表，再发送一次短推理请求验证服务。ASR 默认使用一秒 PCM 音调。若模型要求真实语音，可在 `asr` 配置中添加 `probe_audio`，指向宿主机上不超过 2 MiB 的 WAV 文件。预热耗时单独记录，并计入冷启动时间。
 
