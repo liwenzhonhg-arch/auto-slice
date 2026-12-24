@@ -152,8 +152,9 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 
 
-def upstream(url, method="GET", data=None, content_type=None, timeout=5, key=None, probe=False):
-    headers = {"Accept": "application/json"}
+def open_upstream(url, method="GET", data=None, content_type=None, timeout=5, key=None, probe=False,
+                  accept="application/json"):
+    headers = {"Accept": accept}
     if content_type:
         headers["Content-Type"] = content_type
     if key:
@@ -162,14 +163,106 @@ def upstream(url, method="GET", data=None, content_type=None, timeout=5, key=Non
         headers["X-Auto-Slice-Readiness"] = "1"
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
     try:
-        response = OPENER.open(req, timeout=timeout)
+        return OPENER.open(req, timeout=timeout)
     except urllib.error.HTTPError as exc:
-        response = exc
+        return exc
+
+
+def upstream(url, method="GET", data=None, content_type=None, timeout=5, key=None, probe=False):
+    response = open_upstream(url, method, data, content_type, timeout, key, probe)
     with response:
         body = response.read(MAX_RESPONSE + 1)
         if len(body) > MAX_RESPONSE:
             raise ValueError("Upstream response exceeds the size limit")
         return response.status, body, response.headers.get("Content-Type", "application/json")
+
+
+def set_response_timeout(response, seconds):
+    """Bound the next blocking read on urllib's underlying socket."""
+    root = getattr(response, "fp", None)
+    pending, seen = [root], set()
+    while pending:
+        obj = pending.pop()
+        if obj is None or id(obj) in seen:
+            continue
+        seen.add(id(obj))
+        sock = getattr(obj, "_sock", None)
+        if sock is not None and hasattr(sock, "settimeout"):
+            sock.settimeout(max(0.001, seconds))
+            return True
+        for name in ("fp", "raw", "_sock"):
+            child = getattr(obj, name, None)
+            if child is not None and not hasattr(child, "settimeout"):
+                pending.append(child)
+    return False
+
+
+class SSEMetrics:
+    """Observe OpenAI-compatible SSE without changing bytes sent to the client."""
+    def __init__(self):
+        self.pending = bytearray()
+        self.data = []
+        self.first_content_seconds = None
+        self.usage = {}
+        self.server_metrics = {}
+        self.done_seen = False
+        self.finish_reasons = []
+        self.error_event = False
+
+    def feed(self, chunk, started):
+        self.pending.extend(chunk)
+        while b"\n" in self.pending:
+            line, _, rest = self.pending.partition(b"\n")
+            self.pending = bytearray(rest)
+            line = line.rstrip(b"\r")
+            if not line:
+                self.finish_event(started)
+            elif line.startswith(b"data:"):
+                self.data.append(line[5:].lstrip(b" "))
+
+    def finish_event(self, started):
+        if not self.data:
+            return
+        payload = b"\n".join(self.data)
+        self.data.clear()
+        if payload == b"[DONE]":
+            self.done_seen = True
+            return
+        try:
+            event = json.loads(payload.decode("utf-8"))
+        except (UnicodeError, ValueError):
+            return
+        if not isinstance(event, dict):
+            return
+        if isinstance(event.get("error"), dict):
+            self.error_event = True
+        usage = event.get("usage")
+        if isinstance(usage, dict):
+            self.usage = usage
+        for key in ("timing", "timings", "performance", "metrics"):
+            value = event.get(key)
+            if isinstance(value, dict):
+                self.server_metrics[key] = value
+        for key in ("ttft_ms", "ttft_seconds", "prefill_tps", "decode_tps",
+                    "prefill_tokens_per_second", "decode_tokens_per_second",
+                    "native_call_count", "native_calls", "native_invocations"):
+            if key in event:
+                self.server_metrics[key] = event[key]
+        choices = event.get("choices")
+        if not isinstance(choices, list):
+            return
+        for choice in choices:
+            if not isinstance(choice, dict):
+                continue
+            reason = choice.get("finish_reason")
+            if isinstance(reason, str) and reason:
+                self.finish_reasons.append(reason)
+            delta = choice.get("delta")
+            content = delta.get("content") if isinstance(delta, dict) else None
+            if isinstance(content, str) and content:
+                if self.first_content_seconds is None:
+                    self.first_content_seconds = time.monotonic() - started
+                break
 
 
 def probe_wav():
@@ -754,16 +847,69 @@ class Controller:
             self.stats = {}
             return result
 
-    def proxy(self, session, task, role, method, path, body, content_type):
+    def relay_sse(self, response, handler, started):
+        tracker = SSEMetrics()
+        total = 0
+        reader = getattr(response, "read1", None) or response.read
+        deadline = started + self.cfg["request_timeout"]
+        handler.begin_sse(response.status, response.headers.get("Content-Type", "text/event-stream"))
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Upstream stream exceeded the request deadline")
+            set_response_timeout(response, remaining)
+            chunk = reader(16384)
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > MAX_RESPONSE:
+                raise ValueError("Upstream response exceeds the size limit")
+            tracker.feed(chunk, started)
+            try:
+                handler.write_sse(chunk)
+            except (BrokenPipeError, ConnectionResetError, socket.timeout, OSError):
+                return {"client_disconnected": True, "usage": tracker.usage,
+                        "ttft_seconds": tracker.first_content_seconds,
+                        "server_metrics": tracker.server_metrics,
+                        "done_seen": tracker.done_seen, "finish_reasons": tracker.finish_reasons,
+                        "upstream_error_event": tracker.error_event}
+        return {"client_disconnected": False, "usage": tracker.usage,
+                "ttft_seconds": tracker.first_content_seconds,
+                "server_metrics": tracker.server_metrics,
+                "done_seen": tracker.done_seen, "finish_reasons": tracker.finish_reasons,
+                "upstream_error_event": tracker.error_event}
+
+    def proxy(self, session, task, role, method, path, body, content_type, stream_handler=None):
         with self.lock:
             self.require_owner(session)
             self.ensure(role, task)
             self.touch()
             started = time.monotonic()
+            streamed = False
+            stream_result = None
+            usage_report = None
             try:
-                status, data, ctype = upstream(self.active_model["base_url"] + path, method,
-                                               body if method == "POST" else None, content_type,
-                                               self.cfg["request_timeout"], self.model_key(role))
+                if stream_handler is not None and method == "POST":
+                    response = open_upstream(self.active_model["base_url"] + path, method, body,
+                                             content_type, self.cfg["request_timeout"], self.model_key(role),
+                                             accept="text/event-stream")
+                    ctype = response.headers.get("Content-Type", "application/json")
+                    if ctype.lower().split(";", 1)[0].strip() == "text/event-stream":
+                        with response:
+                            status = response.status
+                            stream_result = self.relay_sse(response, stream_handler, started)
+                        streamed = True
+                        usage_report = stream_result["usage"]
+                    else:
+                        with response:
+                            status = response.status
+                            data = response.read(MAX_RESPONSE + 1)
+                            if len(data) > MAX_RESPONSE:
+                                raise ValueError("Upstream response exceeds the size limit")
+                else:
+                    status, data, ctype = upstream(self.active_model["base_url"] + path, method,
+                                                   body if method == "POST" else None, content_type,
+                                                   self.cfg["request_timeout"], self.model_key(role))
             except (OSError, ValueError, urllib.error.URLError) as exc:
                 elapsed = time.monotonic() - started
                 if method == "POST":
@@ -793,8 +939,9 @@ class Controller:
                 self.task_stats(task)["inference_seconds"] += elapsed
                 self.task_stats(task)["inference_requests"] += 1
                 try:
-                    obj = json.loads(data)
-                    report = obj.get("usage", {})
+                    report = usage_report if streamed else json.loads(data).get("usage", {})
+                    if not isinstance(report, dict):
+                        report = {}
                     for src, dst in (("prompt_tokens", "input_tokens"), ("completion_tokens", "output_tokens")):
                         if type(report.get(src)) is int and report[src] >= 0:
                             tokens[dst] = report[src]
@@ -804,8 +951,20 @@ class Controller:
                 except (ValueError, AttributeError):
                     pass
             self.event("inference" if method == "POST" else "probe", task, role=role, status=status,
-                       seconds=elapsed, usage=usage, **tokens)
+                       seconds=elapsed, usage=usage, streamed=streamed,
+                       stream_ttft_seconds=(stream_result.get("ttft_seconds") if stream_result else None),
+                       server_metrics=(stream_result.get("server_metrics") if stream_result else None),
+                       stream_done_seen=(stream_result.get("done_seen") if stream_result else None),
+                       upstream_error_event=(stream_result.get("upstream_error_event") if stream_result else None),
+                       finish_reasons=(stream_result.get("finish_reasons") if stream_result else None),
+                       outcome=("client_disconnected" if stream_result and stream_result["client_disconnected"] else
+                                "upstream_error_event" if stream_result and stream_result["upstream_error_event"] else
+                                "complete" if stream_result and stream_result["done_seen"] else
+                                "upstream_eof_without_done" if stream_result else "complete"),
+                       **tokens)
             self.touch()
+            if streamed:
+                return None, None, ctype
             return status, data, ctype
 
     def status(self):
@@ -839,7 +998,7 @@ class Controller:
                 "max_resident_models": self.cfg["max_resident_models"],
                 "resident_processes": self.resident_processes(),
                 "models": {r: {k: v for k, v in self.registry.resolve(r)["public"].items()
-                               if k in ("model_id", "revision", "launch_sha256")}
+                               if k in ("model_id", "revision", "launch_sha256", "launch_parameters")}
                            for r in ROLES},
                 "timeouts": {k: self.cfg[k] for k in ("startup_timeout", "stop_timeout", "kill_timeout",
                                                     "request_timeout", "drain_seconds")},
@@ -877,6 +1036,7 @@ class Handler(BaseHTTPRequestHandler):
     def setup(self):
         super().setup()
         self.connection.settimeout(30)
+        self._stream_started = False
 
     def log_message(self, *args):
         pass
@@ -893,6 +1053,20 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError):
             pass
+
+    def begin_sse(self, status, ctype):
+        safe_type = ctype.split("\r")[0].split("\n")[0]
+        self.send_response(status)
+        self.send_header("Content-Type", safe_type)
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self._stream_started = True
+
+    def write_sse(self, data):
+        self.wfile.write(data)
+        self.wfile.flush()
 
     def authenticate(self):
         addr = ipaddress.ip_address(self.client_address[0])
@@ -969,12 +1143,23 @@ class Handler(BaseHTTPRequestHandler):
                 body = self.rfile.read(length)
                 if len(body) != length:
                     raise ManagerError(400, "Incomplete request body")
-            status, data, ctype = control.proxy(session, task, role, self.command, route, body, ctype)
-            self.reply(status, data, ctype)
+            stream_request = False
+            if self.command == "POST" and role == "llm" and route == "/v1/chat/completions":
+                try:
+                    request_json = json.loads(body)
+                    stream_request = isinstance(request_json, dict) and request_json.get("stream") is True
+                except (ValueError, UnicodeError):
+                    pass
+            status, data, ctype = control.proxy(session, task, role, self.command, route, body, ctype,
+                                                stream_handler=self if stream_request else None)
+            if status is not None:
+                self.reply(status, data, ctype)
         except ManagerError as exc:
-            self.reply(exc.code, {"error": str(exc)})
+            if not self._stream_started:
+                self.reply(exc.code, {"error": str(exc)})
         except (OSError, ValueError, RuntimeError) as exc:
-            self.reply(503, {"error": "Manager operation failed", "type": type(exc).__name__})
+            if not self._stream_started:
+                self.reply(503, {"error": "Manager operation failed", "type": type(exc).__name__})
 
     do_GET = handle_request
     do_POST = handle_request

@@ -5,6 +5,7 @@ import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -189,6 +190,101 @@ class V4Integration(unittest.TestCase):
         self.assertEqual(result["switches"], 1)
         self.assertGreater(result["inference_seconds"], .9)
         self.assertEqual(result["by_task"]["a" * 20]["output_tokens"], 10)
+        self.assert_exclusive()
+
+    def test_sse_relay_forwards_content_before_upstream_finishes_and_keeps_status_live(self):
+        self.stop_manager()
+        self.config["models"]["llm"]["argv"] += ["--stream-delay", ".2"]
+        self.start_manager()
+        self.client.acquire()
+        task = "c" * 20
+        self.client.activate("llm", task, 8)
+        req = urllib.request.Request(self.url + "/llm/v1/chat/completions",
+            data=json.dumps({"model": "mock-llm", "messages": [{"role": "user", "content": "stream test"}],
+                             "stream": True}).encode(),
+            headers={"Authorization": "Bearer " + self.client.credential(task),
+                     "Content-Type": "application/json", "Accept": "text/event-stream"})
+        started = time.monotonic()
+        first_content_at = None
+        with urllib.request.urlopen(req, timeout=8) as response:
+            self.assertTrue(response.headers.get("Content-Type", "").startswith("text/event-stream"))
+            while True:
+                line = response.readline()
+                self.assertTrue(line, "stream ended before first content")
+                if not line.startswith(b"data:"):
+                    continue
+                payload = line[5:].strip()
+                if payload == b"[DONE]":
+                    self.fail("upstream finished before forwarding its first content token")
+                event = json.loads(payload)
+                choices = event.get("choices", [])
+                content = choices[0].get("delta", {}).get("content") if choices else None
+                if content:
+                    first_content_at = time.monotonic()
+                    break
+            self.assertGreater(first_content_at - started, .25)
+            self.assertLess(first_content_at - started, 1.5)
+            self.assertFalse(any(row["kind"] == "request_end" for row in self.rows()))
+            status_started = time.monotonic()
+            self.assertTrue(self.client.request("/v1/status")["model_process"]["running"])
+            self.assertIn("system_memory", self.client.request("/v1/resources"))
+            self.assertLess(time.monotonic() - status_started, .5)
+            tail = response.read()
+            self.assertIn(b"[DONE]", tail)
+        self.assertTrue(any(row["kind"] == "request_end" for row in self.rows()))
+        result = self.client.release()
+        self.assertEqual(result["input_tokens"], 22)
+        self.assertEqual(result["output_tokens"], 2)
+        manager_events = [json.loads(line) for line in (self.root / "state" / "events.jsonl").read_text().splitlines()]
+        inference = [row for row in manager_events if row.get("kind") == "inference"][-1]
+        self.assertGreater(inference["stream_ttft_seconds"], .25)
+        self.assertEqual(inference["server_metrics"]["timing"]["native_call_count"], 4)
+        self.assert_exclusive()
+
+    def test_sse_timeout_closes_partial_stream_and_reclaims_uncertain_model(self):
+        self.stop_manager()
+        self.config.update(request_timeout=.4, drain_seconds=.1)
+        self.config["models"]["llm"]["argv"] += ["--stream-delay", "2"]
+        self.start_manager()
+        self.client.acquire()
+        task = "d" * 20
+        self.client.activate("llm", task, 8)
+        req = urllib.request.Request(self.url + "/llm/v1/chat/completions",
+            data=json.dumps({"model": "mock-llm", "messages": [{"role": "user", "content": "timeout"}],
+                             "stream": True}).encode(),
+            headers={"Authorization": "Bearer " + self.client.credential(task),
+                     "Content-Type": "application/json", "Accept": "text/event-stream"})
+        with urllib.request.urlopen(req, timeout=8) as response:
+            self.assertTrue(response.readline().startswith(b"data:"))
+            tail = response.read()
+            self.assertNotIn(b"[DONE]", tail)
+        wait_for(lambda: self.client.request("/v1/status")["model_process"]["running"] is False)
+        events = [json.loads(line) for line in (self.root / "state" / "events.jsonl").read_text().splitlines()]
+        self.assertTrue(any(row.get("kind") == "upstream_error" and row.get("reason") == "TimeoutError"
+                            for row in events))
+        self.client.release()
+        self.assert_exclusive()
+
+    def test_sse_client_disconnect_is_logged_without_stopping_the_model(self):
+        self.stop_manager()
+        self.config["models"]["llm"]["argv"] += ["--stream-delay", ".25"]
+        self.start_manager()
+        self.client.acquire()
+        task = "e" * 20
+        self.client.activate("llm", task, 8)
+        req = urllib.request.Request(self.url + "/llm/v1/chat/completions",
+            data=json.dumps({"model": "mock-llm", "messages": [{"role": "user", "content": "disconnect"}],
+                             "stream": True}).encode(),
+            headers={"Authorization": "Bearer " + self.client.credential(task),
+                     "Content-Type": "application/json", "Accept": "text/event-stream"})
+        response = urllib.request.urlopen(req, timeout=8)
+        self.assertTrue(response.readline().startswith(b"data:"))
+        response.fp.raw._sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        response.close()
+        wait_for(lambda: any(json.loads(line).get("outcome") == "client_disconnected"
+                             for line in (self.root / "state" / "events.jsonl").read_text().splitlines()), seconds=5)
+        self.assertTrue(self.client.request("/v1/status")["model_process"]["running"])
+        self.client.release()
         self.assert_exclusive()
 
     def test_resident_llm_and_embedding_are_reused_and_released(self):

@@ -23,9 +23,12 @@ class MockLLM(BaseHTTPRequestHandler):
         type(self).requests.append(request)
         if request.get("stream"):
             chunks = [
+                {"choices": [{"delta": {"role": "assistant"}}]},
+                {"choices": [{"delta": {"content": ""}}]},
                 {"choices": [{"delta": {"content": "测"}}]},
                 {"choices": [{"delta": {"content": "试"}}]},
-                {"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 2}},
+                {"choices": [], "usage": {"prompt_tokens": 12, "completion_tokens": 2},
+                 "timing": {"prefill_tps": 13.5, "decode_tps": 2.1, "native_call_count": 4}},
             ]
             self.send_response(200)
             self.send_header("Content-Type", "text/event-stream")
@@ -94,13 +97,51 @@ class LLMBenchmarkTests(unittest.TestCase):
             self.assertEqual(MockLLM.requests[-1]["stream"], False)
 
     def test_stream_records_client_ttft_and_exact_usage(self):
-        result = self.run_tool(["--url", self.url, "--model", "mock-qwen", "--prompt", "stream sample",
-                                "--repeat", "1", "--warmup", "0", "--stream", "--format", "markdown"])
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn("stream", result.stdout)
-        self.assertIn("12", result.stdout)
+        with tempfile.TemporaryDirectory() as temp:
+            out = Path(temp) / "stream.json"
+            result = self.run_tool(["--url", self.url, "--model", "mock-qwen", "--prompt", "stream sample",
+                                    "--repeat", "1", "--warmup", "0", "--stream", "--output", str(out)])
+            self.assertEqual(result.returncode, 0, result.stderr)
+            call = json.loads(out.read_text(encoding="utf-8"))["calls"][0]
+            self.assertGreater(call["ttft_seconds"], 0)
+            self.assertEqual(call["input_tokens"], 12)
+            self.assertEqual(call["output_tokens"], 2)
+            self.assertEqual(call["prefill_tokens_per_second"], 13.5)
+            self.assertEqual(call["decode_tokens_per_second"], 2.1)
+            self.assertEqual(call["native_call_count"], 4)
+            self.assertEqual(call["retry_count"], 0)
+            self.assertTrue(call["stream_done_seen"])
         self.assertEqual(MockLLM.requests[-1]["stream"], True)
         self.assertEqual(MockLLM.requests[-1]["stream_options"], {"include_usage": True})
+
+    def test_stream_without_done_is_failed_and_usage_is_unavailable(self):
+        class BrokenStream(MockLLM):
+            def do_POST(self):
+                self.rfile.read(int(self.headers.get("Content-Length", "0")))
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.end_headers()
+                self.wfile.write(b'data: {"choices":[{"delta":{"content":"partial"}}]}\n\n')
+                self.wfile.flush()
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), BrokenStream)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            with tempfile.TemporaryDirectory() as temp:
+                out = Path(temp) / "broken.json"
+                result = self.run_tool(["--url", f"http://127.0.0.1:{server.server_port}", "--model", "mock",
+                                        "--prompt", "partial", "--repeat", "1", "--warmup", "0",
+                                        "--stream", "--output", str(out)])
+                self.assertEqual(result.returncode, 1)
+                call = json.loads(out.read_text(encoding="utf-8"))["calls"][0]
+                self.assertEqual(call["status"], "failed")
+                self.assertFalse(call["stream_done_seen"])
+                self.assertIsNone(call["input_tokens"])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=5)
 
 
 if __name__ == "__main__":

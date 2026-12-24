@@ -17,6 +17,7 @@ p.add_argument("--port", type=int, required=True)
 p.add_argument("--events", required=True)
 p.add_argument("--lock", required=True)
 p.add_argument("--delay", type=float, default=0)
+p.add_argument("--stream-delay", type=float, default=0)
 p.add_argument("--fail-start", action="store_true")
 p.add_argument("--fail-start-file", type=Path)
 p.add_argument("--fail-probe", action="store_true")
@@ -75,6 +76,7 @@ server = ThreadingHTTPServer(("127.0.0.1", args.port), FakeHandler)
 server.daemon_threads = True
 server.offline = set()
 server.mode = ""
+server.stream_delay = args.stream_delay
 server.calls = []
 server.lock = threading.Lock()
 if args.ignore_term:

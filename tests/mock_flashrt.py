@@ -18,6 +18,7 @@ class MockServer(ThreadingHTTPServer):
         super().__init__(("127.0.0.1", 0), Handler)
         self.offline = set()
         self.mode = ""
+        self.stream_delay = 0
         self.calls = []
         self.lock = threading.Lock()
 
@@ -112,6 +113,35 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(400, {})
         if kind == "llm" and path == "/v1/chat/completions":
             prompt = data["messages"][-1]["content"]
+            if data.get("stream") is True:
+                self.send_response(200)
+                self.send_header("Content-Type", "text/event-stream")
+                self.send_header("Cache-Control", "no-cache")
+                self.end_headers()
+                events = [
+                    {"choices": [{"delta": {"role": "assistant"}}]},
+                    {"choices": [{"delta": {"content": ""}}]},
+                    {"choices": [{"delta": {"content": "首个"}}]},
+                    {"choices": [{"delta": {"content": "内容"}}]},
+                    {"choices": [], "usage": {"prompt_tokens": 22, "completion_tokens": 2},
+                     "timing": {"prefill_tps": 13.5, "decode_tps": 2.1, "native_call_count": 4}},
+                ]
+                for index, event in enumerate(events):
+                    if index and self.server.stream_delay:
+                        time.sleep(self.server.stream_delay)
+                    try:
+                        self.wfile.write(("data: " + json.dumps(event, ensure_ascii=False) + "\n\n").encode())
+                        self.wfile.flush()
+                    except OSError:
+                        return
+                if self.server.stream_delay:
+                    time.sleep(self.server.stream_delay)
+                try:
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                except OSError:
+                    pass
+                return
             if mode == "invalid_chat_json_once":
                 self.server.mode = ""
                 content = "{"
