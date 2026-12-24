@@ -566,18 +566,22 @@ def slice_options(cfg):
     if not titles:
         options["no_titles"] = True
     processing = {key: defaults[key] for key in
-                  ("correction_mode", "correction_output", "correction_domain", "correction_batch_size")}
+                  ("correction_mode", "correction_output", "correction_domain", "correction_batch_size",
+                   "correction_batch_strategy")}
     processing["asr_timing_policy"] = asr_policy(defaults["asr_timing_policy"])
     processing["asr_allow_chunk_fallback"] = False
     processing["asr_save_raw"] = yes("在本地保存原始 ASR 响应？内容可能包含隐私", False)
     if yes("调整文本纠错参数？", False):
-        processing["correction_mode"] = ("standard", "fast", "off")[pick(
-            ["standard", "fast", "off"], ("standard", "fast", "off").index(processing["correction_mode"]) + 1)]
+        modes = ("standard", "optimized", "fast", "off")
+        processing["correction_mode"] = modes[pick(list(modes), modes.index(processing["correction_mode"]) + 1)]
         processing["correction_output"] = ("full", "sparse")[pick(
             ["full", "sparse"], ("full", "sparse").index(processing["correction_output"]) + 1)]
         processing["correction_domain"] = ("general", "technology", "medical")[pick(
             ["general", "technology", "medical"],
             ("general", "technology", "medical").index(processing["correction_domain"]) + 1)]
+        strategies = ("fixed", "adaptive")
+        processing["correction_batch_strategy"] = strategies[pick(
+            list(strategies), strategies.index(processing["correction_batch_strategy"]) + 1)]
         while True:
             value = ask("纠错批大小，1～50", processing["correction_batch_size"])
             try:
@@ -868,10 +872,13 @@ def recover_from_output(cfg):
                                     "no_descriptions", "no_titles") if k in opts}
     options["no_subtitles"] = not opts.get("subtitles", True)
     import config as app_config
-    processing = {k: app_config._cfg[k] for k in ("correction_mode", "correction_output", "correction_domain", "correction_batch_size")}
+    processing = {k: app_config._cfg[k] for k in
+                  ("correction_mode", "correction_output", "correction_domain", "correction_batch_size",
+                   "correction_batch_strategy")}
     stage = state.get("stages", {}).get("3", {})
     for key, field in (("mode", "correction_mode"), ("output", "correction_output"),
-                       ("domain", "correction_domain"), ("batch_size", "correction_batch_size")):
+                       ("domain", "correction_domain"), ("batch_size", "correction_batch_size"),
+                       ("batch_strategy", "correction_batch_strategy")):
         if key in stage:
             processing[field] = stage[key]
     processing.update(asr_timing_policy=timing, asr_allow_chunk_fallback=False, asr_save_raw=False)

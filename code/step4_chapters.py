@@ -12,6 +12,7 @@ import segmenter
 from metrics import record
 
 SYS = "你是直播内容编辑，擅长给长直播的章节写标题和导读。只输出JSON。"
+SYS_FRAGMENT = "只根据文字稿提炼内容，不补充推断。"
 LOW_PAUSE, LOW_SCORE = 0.6, 1.8      # 低于这两个值的切点，在报告里标“低置信度”
 
 
@@ -31,6 +32,31 @@ def pauses(S, wav, sil=None):
                 best = max(best, y - x)
         out[s["id"]] = best
     return out
+
+
+def summarize_fragment(text, depth=0, split_allowed=True):
+    prompt = f"""请用中文简要概括这段章节文字稿的具体内容，保留关键主题和事实，不写标题，不加入推断，最多100字。
+
+文字稿：
+{text}
+
+只输出JSON：{{"summary":"..."}}"""
+    def validate(r):
+        summary = r.get("summary")
+        if not isinstance(summary, str) or not summary.strip() or len(summary.strip()) > 200:
+            raise ResponseError("Chapter fragment summary is invalid")
+        return summary.strip()
+    try:
+        return chat(prompt, SYS_FRAGMENT, validate=validate, operation="chapter_fragment_summary")
+    except ContextLimitError:
+        if not split_allowed or depth >= 12 or len(text) < 2:
+            raise
+        mid = len(text) // 2
+        boundaries = [i + 1 for i, ch in enumerate(text) if ch in "。！？!?；;" and len(text)//4 <= i < 3*len(text)//4]
+        cut = min(boundaries, key=lambda i: abs(i-mid)) if boundaries else mid
+        left = summarize_fragment(text[:cut], depth + 1)
+        right = summarize_fragment(text[cut:], depth + 1)
+        return summarize_fragment(left + "\n" + right, depth + 1, split_allowed=False)
 
 
 def describe(text, depth=0):
@@ -55,16 +81,13 @@ def describe(text, depth=0):
     except ContextLimitError:
         if depth >= 12 or len(text) < 2:
             raise
-        # Summarize bounded portions, then use the same business prompt on
-        # their summaries. Never silently discard the end of a chapter.
-        mid = len(text) // 2
-        boundaries = [i + 1 for i, ch in enumerate(text) if ch in "。！？!?；;" and len(text)//4 <= i < 3*len(text)//4]
-        cut = min(boundaries, key=lambda i: abs(i-mid)) if boundaries else mid
-        a, b = describe(text[:cut], depth+1), describe(text[cut:], depth+1)
-        combined = "\n".join((a[0], a[1], b[0], b[1]))
-        if len(combined) >= len(text):
-            raise ContextLimitError("Chapter summaries do not fit configured context")
-        return describe(combined, depth+1)
+        # Compress each source fragment without generating throwaway titles;
+        # the final business prompt still creates the chapter's title/summary.
+        compact = summarize_fragment(text)
+        if len(compact) >= len(text):
+            raise ContextLimitError("Chapter fragment summaries did not reduce input")
+        record("chapter_summary_compressed", source_chars=len(text), summary_chars=len(compact))
+        return describe(compact, depth + 1)
 
 
 def explain(parts, score):

@@ -117,6 +117,17 @@ class Handler(BaseHTTPRequestHandler):
                 content = "{"
             elif "判断主题并列出" in prompt:
                 content = json.dumps({"topic": "测试主题", "terms": []}, ensure_ascii=False)
+            elif '"sentence_id"' in prompt and "局部替换" in prompt:
+                matches = re.findall(r"^(\d+)\t(.*)$", prompt, re.M)
+                if mode == "bad_edits":
+                    content = json.dumps({"edits": [{"sentence_id": 999, "original": "错字", "replacement": "正字"}]}, ensure_ascii=False)
+                else:
+                    edits = []
+                    for sid, text in matches:
+                        source = "技术讨论"
+                        if source in text:
+                            edits.append({"sentence_id": int(sid), "original": source, "replacement": "工程讨论"})
+                    content = json.dumps({"edits": edits}, ensure_ascii=False)
             elif "请纠正下面" in prompt:
                 matches = re.findall(r"^(\d+)\t(.*)$", prompt, re.M)
                 if mode == "batch_http_error" and len(matches) > 1:

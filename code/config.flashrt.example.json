@@ -16,6 +16,7 @@
   "json_retries": 1,
   "validation_retries": 1,
   "correction_batch_size": 5,
+  "correction_batch_strategy": "fixed",
   "correction_domain": "general",
   "custom_terms": [],
   "custom_terms_file": "",

@@ -151,6 +151,7 @@ def identity(video, target, chapter_mode=None, output_options=None, video_sha256
                    "sources": sources("step3_correct.py", "term_fixes.json", "llm.py", "flashrt_client.py"),
                    "settings": scoped(stage_settings("correction"), "llm"), "domain": config._cfg["correction_domain"],
                    "terms": config.correction_terms(), "batch_size": config._cfg["correction_batch_size"],
+                   "batch_strategy": config._cfg["correction_batch_strategy"],
                    "mode": config._cfg["correction_mode"], "output": config._cfg["correction_output"],
                    "retries": [config._cfg["json_retries"], config._cfg["validation_retries"]]}
     contract = embedding_contract()

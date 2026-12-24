@@ -23,6 +23,7 @@ import multipart_support
 import run
 import segmenter
 import step3_correct as correction
+import step4_chapters as chapters
 import step5_export
 import subtitles
 from flashrt_client import ResponseError, performance
@@ -135,6 +136,53 @@ class MaintenanceTests(unittest.TestCase):
         with self.assertRaises(ResponseError):
             correction.validate_fixed({"fixed": [{"id": 0, "text": 2}, {"id": 1, "text": "文本"}]}, batch)
         self.assertFalse(correction.safe_edit("原始句子", "原始句子增加很多内容"))
+
+    def test_incremental_edits_are_exact_and_local(self):
+        batch = [{"id": 0, "text": "这是技术讨论内容。"}, {"id": 1, "text": "后续技术讨论。"}]
+        self.assertEqual(correction.validate_edits({"edits": [
+            {"sentence_id": 0, "original": "技术讨论", "replacement": "工程讨论"}]}, batch),
+            ["这是工程讨论内容。", "后续技术讨论。"])
+        invalid = [
+            {"edits": [{"sentence_id": 9, "original": "技术", "replacement": "工程"}]},
+            {"edits": [{"sentence_id": 0, "original": "这是", "replacement": "完全不同的长内容"}]},
+            {"edits": [{"sentence_id": 0, "original": "技术", "replacement": "工程"},
+                        {"sentence_id": 0, "original": "技术讨论", "replacement": "工程讨论"}]},
+        ]
+        for result in invalid:
+            with self.subTest(result=result), self.assertRaises(ResponseError):
+                correction.validate_edits(result, batch)
+
+    def test_optimized_correction_and_standard_fallback(self):
+        config._cfg["correction_mode"] = "optimized"
+        config._cfg["correction_output"] = "full"
+        rows = self.run_correction("optimized", "", 3)
+        self.assertEqual(rows[0]["text"], "这是第0句工程讨论内容。")
+        self.server.mode = "bad_edits"
+        rows = self.run_correction("optimized_fallback", "bad_edits", 3)
+        self.assertEqual(rows[0]["text"], "这是第0句技术讨论内容。")
+        events = self.events_read()
+        self.assertTrue(any(e["kind"] == "correction_incremental_batch" for e in events))
+        self.assertTrue(any(e["kind"] == "correction_optimized_fallback" for e in events))
+
+    def test_adaptive_batch_reduces_after_capacity_error(self):
+        config._cfg["correction_batch_strategy"] = "adaptive"
+        rows = self.run_correction("adaptive", "batch_http_error", 3)
+        self.assertEqual(len(rows), 3)
+        self.assertTrue(any(e["kind"] == "correction_batch_adapted" and e.get("next_size") == 1
+                            for e in self.events_read()))
+
+    def test_chapter_context_recovery_summarizes_fragments_without_child_titles(self):
+        calls = []
+        def fake_chat(prompt, system, validate, operation):
+            calls.append(operation)
+            if operation == "chapter_description" and "原始长内容" in prompt:
+                raise chapters.ContextLimitError("long chapter")
+            if operation == "chapter_fragment_summary":
+                return "压缩后的章节内容摘要"
+            return "主题标题", "最终导读"
+        with patch.object(chapters, "chat", side_effect=fake_chat):
+            self.assertEqual(chapters.describe("原始长内容" * 100), ("主题标题", "最终导读"))
+        self.assertEqual(calls, ["chapter_description", "chapter_fragment_summary", "chapter_description"])
 
     def run_correction(self, name, mode, size):
         work = self.path / name
