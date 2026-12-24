@@ -24,6 +24,8 @@ Linux 启动、容器网络、鉴权及桌面入口见 [Linux 工作台指南](d
 
 V4.4 增加全局命令安装和宿主机 Model Manager 用户服务，见 [V4.4 部署与日常启动](docs/V4.4_DEPLOYMENT.md)。
 
+LLM 固定 Prompt 的 HTTP、streaming、冷启动和热模型测量方法见 [V4.4 LLM 性能诊断](docs/V4.4_LLM_BENCHMARK.md)。
+
 ~~~bash
 cd /workspace/apps/auto-slice-v4.2
 export AUTOSLICE_PYTHON=/workspace/venvs/auto-slice-v4.2/bin/python

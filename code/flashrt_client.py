@@ -57,7 +57,8 @@ def performance(obj):
         blocks["provider"] = gateway["provider"]
     direct = {k: v for k, v in obj.items() if k in (
         "ttft_ms", "ttft_seconds", "ttft_s", "prefill_tps", "decode_tps",
-        "prefill_tokens_per_second", "decode_tokens_per_second", "e2e_seconds", "e2e_ms")}
+        "prefill_tokens_per_second", "decode_tokens_per_second", "e2e_seconds", "e2e_ms",
+        "native_call_count", "native_calls", "native_invocations")}
     if direct:
         blocks["response"] = direct
     def numeric_fields(value):
@@ -82,6 +83,7 @@ def performance(obj):
         "server_e2e_seconds": (("e2e_seconds", 1), ("e2e_s", 1), ("e2e_ms", .001)),
         "server_asr_seconds": (("asr_s", 1), ("asr_seconds", 1)),
         "server_asr_rtf": (("asr_rtf", 1), ("rtf", 1)),
+        "native_call_count": (("native_call_count", 1), ("native_calls", 1), ("native_invocations", 1)),
     }
     def lookup(tree, key):
         if key in tree and type(tree[key]) in (int, float):
@@ -233,8 +235,12 @@ class FlashRTClient:
                 "max_tokens": self.cfg["llm_max_tokens"]}
         if self.cfg["llm_temperature"] is not None:
             body["temperature"] = self.cfg["llm_temperature"]
-        if json_mode and self.cfg["llm_response_format"] == "json_object":
+        response_format = "json_object" if json_mode and self.cfg["llm_response_format"] == "json_object" else "none"
+        if response_format == "json_object":
             body["response_format"] = {"type": "json_object"}
+        record("llm_request", operation=operation, model_id=self.cfg["llm_model"], stream=False,
+               max_tokens=self.cfg["llm_max_tokens"], response_format=response_format,
+               thinking_mode="not_requested")
         obj = self._post("llm", "/v1/chat/completions", body)
         if obj.get("model") and obj["model"] != self.cfg["llm_model"]:
             raise BusinessResponseError("Chat response model does not match the configured ID")
@@ -246,7 +252,8 @@ class FlashRTClient:
         if not isinstance(content, str) or not content.strip():
             raise BusinessResponseError("Chat response has no text content")
         usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
-        record("llm_usage", operation=operation, input_tokens=usage.get("prompt_tokens"), output_tokens=usage.get("completion_tokens"),
+        record("llm_usage", operation=operation, model_id=self.cfg["llm_model"], stream=False,
+               requested_max_tokens=self.cfg["llm_max_tokens"], input_tokens=usage.get("prompt_tokens"), output_tokens=usage.get("completion_tokens"),
                **performance(obj), finish_reason=choices[0].get("finish_reason"))
         if choices[0].get("finish_reason") == "length":
             raise BusinessResponseError("Chat output reached the token limit")

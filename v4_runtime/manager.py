@@ -56,6 +56,17 @@ def atomic_json(path, value):
     os.replace(tmp, path)
 
 
+def mem_available_bytes():
+    try:
+        for line in Path("/proc/meminfo").read_text(encoding="ascii").splitlines():
+            if line.startswith("MemAvailable:"):
+                fields = line.split()
+                return int(fields[1]) * 1024 if len(fields) >= 2 else None
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def read_config(path):
     path = Path(path).resolve()
     cfg = json.loads(path.read_text(encoding="utf-8"))
@@ -658,7 +669,18 @@ class Controller:
                            for r in ROLES},
                 "timeouts": {k: self.cfg[k] for k in ("startup_timeout", "stop_timeout", "kill_timeout",
                                                     "request_timeout", "drain_seconds")},
-                "usage": group_usage(proc.pid) if proc else None}
+                 "usage": group_usage(proc.pid) if running else None,
+                 "system_memory": {"mem_available_bytes": mem_available_bytes()}}
+
+    def resources(self):
+        proc = self.proc
+        info = process_info(proc.pid) if proc else None
+        running = bool(info and info["state"] != "Z" and self.identity and same_process(self.identity))
+        return {"role": self.role if running else None,
+                "pid": proc.pid if proc and running else None,
+                "process_usage": group_usage(proc.pid) if proc and running else None,
+                "system_memory": {"mem_available_bytes": mem_available_bytes()},
+                "sampled_at": time.time()}
 
     def close(self):
         with self.lock:
@@ -732,6 +754,8 @@ class Handler(BaseHTTPRequestHandler):
             control = self.server.controller
             if self.command == "GET" and path == "/v1/status":
                 return self.reply(200, control.status())
+            if self.command == "GET" and path == "/v1/resources":
+                return self.reply(200, control.resources())
             if self.command == "GET" and path == "/v1/registry":
                 return self.reply(200, {"models": control.registry.catalog()})
             if self.command == "POST" and path == "/v1/models/validate":

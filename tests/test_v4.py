@@ -239,6 +239,36 @@ class V4Integration(unittest.TestCase):
         self.client.release()
         self.assert_exclusive()
 
+    def test_resource_route_reports_owned_process_rss_and_memavailable(self):
+        self.client.acquire()
+        try:
+            self.client.activate("llm", "a" * 20, 8)
+            resources = self.client.request("/v1/resources")
+            self.assertEqual(resources["role"], "llm")
+            self.assertIsInstance(resources["process_usage"]["rss_bytes"], int)
+            self.assertGreater(resources["process_usage"]["rss_bytes"], 0)
+            available = resources["system_memory"]["mem_available_bytes"]
+            self.assertTrue(available is None or type(available) is int)
+        finally:
+            self.client.release()
+
+    def test_llm_benchmark_records_managed_cold_requests(self):
+        output = self.root / "llm-benchmark.json"
+        result = subprocess.run([sys.executable, str(ROOT / "scripts/benchmark_llm.py"),
+                                 "--manager-url", self.url, "--token-file", str(self.token),
+                                 "--prompt", "fixed diagnostic prompt", "--repeat", "2",
+                                 "--warmup", "0", "--cold-each", "--output", str(output)],
+                                capture_output=True, text=True, encoding="utf-8", timeout=45)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        report = json.loads(output.read_text(encoding="utf-8"))
+        self.assertEqual(report["metadata"]["model_id"], "mock-llm")
+        self.assertEqual([x["run_mode"] for x in report["calls"]], ["cold", "cold"])
+        self.assertEqual(report["summary"]["input_tokens"], 40)
+        self.assertEqual(report["summary"]["output_tokens"], 20)
+        self.assertGreater(report["resource_samples"]["peak_process_group_rss_bytes"], 0)
+        self.assertGreaterEqual(len(report["manager_sessions"]), 2)
+        self.assert_exclusive()
+
     def test_unresponsive_owned_model_is_stopped_before_switch(self):
         self.stop_manager()
         self.config["models"]["asr"]["argv"].append("--ignore-term")
