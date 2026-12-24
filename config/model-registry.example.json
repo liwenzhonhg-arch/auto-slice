@@ -11,6 +11,9 @@
       "parameters": {
         "accuracy": {"type": "float", "default": 0.99, "min": 0.0, "max": 1.0, "flag": "--accuracy-level"},
         "sequence": {"type": "int", "default": 4096, "min": 512, "max": 8192, "flag": "--max-seq"},
+        "prefill_cap": {"type": "int", "default": 4095, "min": 1, "max": 65536, "flag": "--prefill-cap"},
+        "stream_chunk": {"type": "int", "default": 16, "min": 1, "max": 256, "flag": "--stream-chunk"},
+        "thinking": {"type": "bool", "default": false, "flag": "--enable-thinking", "switch": true},
         "tokens": {"type": "int", "default": 512, "min": 32, "max": 2048, "app": "llm_max_tokens"},
         "temperature": {"type": "float", "default": 0.2, "min": 0.0, "max": 2.0, "app": "llm_temperature"}
       }
@@ -24,7 +27,84 @@
       ],
       "argv": ["/usr/local/bin/flashcli", "serve", "/absolute/path/to/titles.bundle", "--host", "127.0.0.1", "--port", "8791"],
       "parameters": {
-        "tokens": {"type": "int", "default": 256, "min": 32, "max": 2048, "app": "llm_max_tokens"}
+        "accuracy": {"type": "float", "default": 0.99, "min": 0.0, "max": 1.0, "flag": "--accuracy-level"},
+        "tokens": {"type": "int", "default": 256, "min": 32, "max": 2048, "app": "llm_max_tokens"},
+        "thinking": {"type": "bool", "default": false, "flag": "--enable-thinking", "switch": true}
+      }
+    },
+    "embedding-qwen3-8b-100": {
+      "role": "embedding",
+      "model_id": "REPLACE_WITH_EMBEDDING_1_0_0_HTTP_MODEL_ID",
+      "revision": "1.0.0",
+      "weights": [
+        {"path": "/absolute/path/to/Qwen3-Embedding-8B-1.0.0.bundle", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}
+      ],
+      "argv": ["/usr/local/bin/flashcli", "serve", "/absolute/path/to/Qwen3-Embedding-8B-1.0.0.bundle", "--host", "127.0.0.1", "--port", "8792"],
+      "parameters": {
+        "accuracy": {"type": "float", "default": 0.99, "min": 0.0, "max": 1.0, "flag": "--accuracy-level"}
+      }
+    },
+    "embedding-qwen3-8b-101": {
+      "role": "embedding",
+      "model_id": "REPLACE_WITH_EMBEDDING_1_0_1_HTTP_MODEL_ID",
+      "revision": "1.0.1",
+      "weights": [
+        {"path": "/absolute/path/to/Qwen3-Embedding-8B-1.0.1.bundle", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}
+      ],
+      "argv": ["/usr/local/bin/flashcli", "serve", "/absolute/path/to/Qwen3-Embedding-8B-1.0.1.bundle", "--host", "127.0.0.1", "--port", "8792"],
+      "parameters": {
+        "accuracy": {"type": "float", "default": 0.99, "min": 0.0, "max": 1.0, "flag": "--accuracy-level"}
+      }
+    },
+    "llm-qwen3-8b-101": {
+      "role": "llm",
+      "model_id": "REPLACE_WITH_QWEN3_8B_1_0_1_HTTP_MODEL_ID",
+      "revision": "1.0.1",
+      "weights": [
+        {"path": "/absolute/path/to/Qwen3-8B-1.0.1.bundle", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}
+      ],
+      "argv": ["/usr/local/bin/flashcli", "serve", "/absolute/path/to/Qwen3-8B-1.0.1.bundle", "--host", "127.0.0.1", "--port", "8791"],
+      "parameters": {
+        "accuracy": {"type": "float", "default": 0.99, "min": 0.0, "max": 1.0, "flag": "--accuracy-level"},
+        "sequence": {"type": "int", "default": 4096, "min": 512, "max": 8192, "flag": "--max-seq"},
+        "prefill_cap": {"type": "int", "default": 4095, "min": 1, "max": 65536, "flag": "--prefill-cap"},
+        "stream_chunk": {"type": "int", "default": 16, "min": 1, "max": 256, "flag": "--stream-chunk"},
+        "thinking": {"type": "bool", "default": false, "flag": "--enable-thinking", "switch": true},
+        "tokens": {"type": "int", "default": 512, "min": 32, "max": 2048, "app": "llm_max_tokens"}
+      }
+    },
+    "llm-nanbeige43-3b-100": {
+      "role": "llm",
+      "model_id": "REPLACE_WITH_NANBEIGE43_3B_HTTP_MODEL_ID",
+      "revision": "1.0.0",
+      "weights": [
+        {"path": "/absolute/path/to/Nanbeige4.3-3B-1.0.0.bundle", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}
+      ],
+      "argv": ["/usr/local/bin/flashcli", "serve", "/absolute/path/to/Nanbeige4.3-3B-1.0.0.bundle", "--host", "127.0.0.1", "--port", "8791"],
+      "parameters": {
+        "accuracy": {"type": "float", "default": 0.99, "min": 0.0, "max": 1.0, "flag": "--accuracy-level"},
+        "sequence": {"type": "int", "default": 4096, "min": 512, "max": 8192, "flag": "--max-seq"},
+        "prefill_cap": {"type": "int", "default": 4095, "min": 1, "max": 65536, "flag": "--prefill-cap"},
+        "stream_chunk": {"type": "int", "default": 16, "min": 1, "max": 256, "flag": "--stream-chunk"},
+        "thinking": {"type": "bool", "default": false, "flag": "--enable-thinking", "switch": true},
+        "tokens": {"type": "int", "default": 512, "min": 32, "max": 2048, "app": "llm_max_tokens"}
+      }
+    },
+    "llm-gemma4-e2b-100": {
+      "role": "llm",
+      "model_id": "REPLACE_WITH_GEMMA4_E2B_HTTP_MODEL_ID",
+      "revision": "1.0.0",
+      "weights": [
+        {"path": "/absolute/path/to/gemma-4-E2B-1.0.0.bundle", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}
+      ],
+      "argv": ["/usr/local/bin/flashcli", "serve", "/absolute/path/to/gemma-4-E2B-1.0.0.bundle", "--host", "127.0.0.1", "--port", "8791"],
+      "parameters": {
+        "accuracy": {"type": "float", "default": 0.99, "min": 0.0, "max": 1.0, "flag": "--accuracy-level"},
+        "sequence": {"type": "int", "default": 4096, "min": 512, "max": 8192, "flag": "--max-seq"},
+        "prefill_cap": {"type": "int", "default": 4095, "min": 1, "max": 65536, "flag": "--prefill-cap"},
+        "stream_chunk": {"type": "int", "default": 16, "min": 1, "max": 256, "flag": "--stream-chunk"},
+        "thinking": {"type": "bool", "default": false, "flag": "--enable-thinking", "switch": true},
+        "tokens": {"type": "int", "default": 512, "min": 32, "max": 2048, "app": "llm_max_tokens"}
       }
     }
   }

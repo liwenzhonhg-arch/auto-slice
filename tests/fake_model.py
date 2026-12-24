@@ -24,6 +24,7 @@ p.add_argument("--ignore-term", action="store_true")
 p.add_argument("--model-id")
 p.add_argument("--weights")
 p.add_argument("--quality", type=int, default=1)
+p.add_argument("--allow-resident", action="store_true")
 args = p.parse_args()
 if args.model_id:
     MODELS[args.role] = args.model_id
@@ -42,12 +43,14 @@ def event(kind):
 if args.fail_start or (args.fail_start_file and args.fail_start_file.exists()):
     event("failed_start")
     raise SystemExit(2)
-lock = open(args.lock, "a+")
-try:
-    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-except BlockingIOError:
-    event("overlap")
-    raise SystemExit(3)
+lock = None
+if not args.allow_resident:
+    lock = open(args.lock, "a+")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        event("overlap")
+        raise SystemExit(3)
 
 
 class FakeHandler(Handler):
@@ -84,4 +87,5 @@ try:
 finally:
     server.server_close()
     event("stop")
-    lock.close()
+    if lock:
+        lock.close()

@@ -37,7 +37,9 @@ class RegistryTests(unittest.TestCase):
                        "parameters": {"seq": {"type": "int", "default": 4096, "min": 512, "max": 8192,
                                                "flag": "--max-seq"},
                                       "tokens": {"type": "int", "default": 256, "min": 1, "max": 2048,
-                                                 "app": "llm_max_tokens"}}}
+                                                 "app": "llm_max_tokens"},
+                                      "thinking": {"type": "bool", "default": False,
+                                                   "flag": "--enable-thinking", "switch": True}}}
             registry = ModelRegistry({"models": models, "model_registry": {"editor": variant}}, root, {})
             raw = {"stages": {"correction": {"id": "editor", "parameters": {"seq": 2048}}}}
             snapshot = registry.snapshot(raw)
@@ -45,6 +47,11 @@ class RegistryTests(unittest.TestCase):
             self.assertEqual(editor["weight_verification"], "verified")
             self.assertEqual(editor["application_parameters"], {"llm_max_tokens": 256})
             self.assertEqual(registry.resolve("llm", editor)["argv"][-2:], ["--max-seq", "2048"])
+            thinking = registry.snapshot({"stages": {"describe": {
+                "id": "editor", "parameters": {"thinking": True}}}})["stages"]["describe"]
+            thinking_argv = registry.resolve("llm", thinking)["argv"]
+            self.assertEqual(thinking_argv[-1], "--enable-thinking")
+            self.assertNotIn("true", thinking_argv)
             alternate = registry.snapshot({"stages": {"correction": {
                 "id": "editor", "parameters": {"seq": 2048, "tokens": 512}}}})
             self.assertEqual(editor["launch_sha256"], alternate["stages"]["correction"]["launch_sha256"])

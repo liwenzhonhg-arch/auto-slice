@@ -8,6 +8,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+from benchmark_llm import ResourceSampler
 
 
 class MockLLM(BaseHTTPRequestHandler):
@@ -63,6 +65,18 @@ class LLMBenchmarkTests(unittest.TestCase):
     def run_tool(self, args):
         return subprocess.run([sys.executable, str(ROOT / "scripts/benchmark_llm.py"), *args],
                               cwd=ROOT, capture_output=True, text=True, encoding="utf-8")
+
+    def test_resource_sampler_sums_resident_model_rss(self):
+        class Client:
+            def request(self, *_args, **_kwargs):
+                return {"resident_processes": [
+                    {"usage": {"rss_bytes": 100}}, {"usage": {"rss_bytes": 80}}],
+                    "system_memory": {"mem_available_bytes": 500}}
+        sampler = ResourceSampler(Client())
+        report = sampler.close()
+        self.assertEqual(report["peak_resident_rss_bytes"], 180)
+        self.assertEqual(report["peak_resident_model_count"], 2)
+        self.assertEqual(report["minimum_mem_available_bytes"], 500)
 
     def test_non_stream_records_exact_usage_and_omits_prompt(self):
         with tempfile.TemporaryDirectory() as temp:

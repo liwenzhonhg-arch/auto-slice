@@ -69,11 +69,15 @@ def external_processes(names, owned_group=None):
     """Find configured serving executables. Never send signals to these processes."""
     found = []
     wanted = {n.casefold() for n in names}
+    if isinstance(owned_group, (set, list, tuple)):
+        owned_groups = set(owned_group)
+    else:
+        owned_groups = {owned_group} if owned_group else set()
     for entry in Path("/proc").iterdir():
         if not entry.name.isdigit() or int(entry.name) == os.getpid():
             continue
         info = process_info(int(entry.name))
-        if not info or info["state"] == "Z" or info["group"] == owned_group:
+        if not info or info["state"] == "Z" or info["group"] in owned_groups:
             continue
         try:
             args = (entry / "cmdline").read_bytes().split(b"\0")

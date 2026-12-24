@@ -204,15 +204,31 @@ class ResourceSampler:
         if self.thread.is_alive():
             self.thread.join(timeout=4)
         self.sample()
-        usage = [x.get("process_usage", {}).get("rss_bytes") for x in self.samples
-                 if isinstance(x.get("process_usage"), dict)
-                 and type(x["process_usage"].get("rss_bytes")) is int]
+        usage = []
+        resident_counts = []
+        for item in self.samples:
+            residents = item.get("resident_processes")
+            if isinstance(residents, list):
+                values = [row.get("usage", {}).get("rss_bytes") for row in residents
+                          if isinstance(row, dict) and isinstance(row.get("usage"), dict)
+                          and type(row["usage"].get("rss_bytes")) is int]
+                resident_counts.append(len(values))
+                if values:
+                    usage.append(sum(values))
+            else:
+                value = item.get("process_usage", {}).get("rss_bytes")
+                if type(value) is int:
+                    usage.append(value)
+                resident_counts.append(1 if type(value) is int else 0)
         available = [x.get("system_memory", {}).get("mem_available_bytes") for x in self.samples
                      if isinstance(x.get("system_memory"), dict)
                      and type(x["system_memory"].get("mem_available_bytes")) is int]
-        return {"samples": len(self.samples), "peak_process_group_rss_bytes": max(usage) if usage else None,
+        peak = max(usage) if usage else None
+        return {"samples": len(self.samples), "peak_process_group_rss_bytes": peak,
+                "peak_resident_rss_bytes": peak,
+                "peak_resident_model_count": max(resident_counts) if resident_counts else None,
                 "minimum_mem_available_bytes": min(available) if available else None,
-                "source": "Model Manager /v1/resources; process-group RSS and /proc/meminfo MemAvailable"}
+                "source": "Model Manager /v1/resources; summed process-group RSS and /proc/meminfo MemAvailable"}
 
 
 def finite_mean(values):
@@ -241,10 +257,14 @@ def summary(calls):
 
 def markdown(report):
     meta, total = report["metadata"], report["summary"]
+    resources = report.get("resource_samples") or {}
+    def show(value):
+        return "unavailable" if value is None else str(value)
     lines = ["# LLM HTTP 性能诊断", "", f"- 模型：`{meta['model_id']}`",
              f"- 版本：`{meta.get('model_version') or 'unavailable'}`",
              f"- 请求模式：`{'stream' if meta['stream'] else 'non-stream'}`",
              f"- 管理路径：`{meta['endpoint_mode']}`",
+             f"- 管理器驻留：`{show(meta.get('manager_resident_mode'))}`；最大模型数：`{show(meta.get('manager_max_resident_models'))}`",
              f"- Prompt SHA-256：`{meta['prompt_sha256']}`（{meta['prompt_characters']} 字符；未保存全文）",
              f"- 启动参数记录：`{json.dumps(meta['runtime_configuration'], ensure_ascii=False)}`", "",
              "| 序号 | 状态 | HTTP 秒 | TTFT 秒 | Input tokens | Output tokens | Prefill tok/s | Decode tok/s | Native calls |",
@@ -256,13 +276,20 @@ def markdown(report):
         lines.append("| " + str(call["index"]) + " | " + call["status"] + " | " +
                      " | ".join("unavailable" if x is None else f"{x:.3f}" if isinstance(x, float) else str(x)
                                for x in values) + " |")
-    lines += ["", "聚合：", "", "```json", json.dumps(total, ensure_ascii=False, indent=2), "```", "",
+    lines += ["", "资源采样：", "",
+              f"- 采样数：{show(resources.get('samples'))}",
+              f"- 驻留模型峰值：{show(resources.get('peak_resident_model_count'))}",
+              f"- 汇总 RSS 峰值 bytes：{show(resources.get('peak_resident_rss_bytes'))}",
+              f"- 最低 MemAvailable bytes：{show(resources.get('minimum_mem_available_bytes'))}",
+              "", "聚合：", "", "```json", json.dumps(total, ensure_ascii=False, indent=2), "```", "",
               "TTFT 的非 stream 项记为 unavailable。Prefill、Decode、native call 和 Token 仅在服务端响应提供时记录；未据应用端耗时推算 FlashRT 原生速度。"]
     return "\n".join(lines) + "\n"
 
 
 def csv_text(report):
     fields = ["model_id", "model_version", "model_launch_sha256", "stream", "prompt_sha256",
+              "manager_resident_mode", "manager_max_resident_models", "peak_resident_rss_bytes",
+              "peak_resident_model_count", "minimum_mem_available_bytes",
               "runtime_configuration_json", "index", "run_mode", "status", "http_status", "activation_seconds", "http_e2e_seconds",
               "ttft_seconds", "server_ttft_seconds", "input_tokens", "output_tokens",
               "prefill_tokens_per_second", "decode_tokens_per_second", "native_call_count",
@@ -274,8 +301,14 @@ def csv_text(report):
     for row in report["calls"]:
         meta = report["metadata"]
         available = row.get("metric_availability", {})
+        resources = report.get("resource_samples") or {}
         flat = dict(row, model_id=meta["model_id"], model_version=meta.get("model_version"),
                     model_launch_sha256=meta.get("model_launch_sha256"), stream=meta["stream"],
+                    manager_resident_mode=meta.get("manager_resident_mode"),
+                    manager_max_resident_models=meta.get("manager_max_resident_models"),
+                    peak_resident_rss_bytes=resources.get("peak_resident_rss_bytes"),
+                    peak_resident_model_count=resources.get("peak_resident_model_count"),
+                    minimum_mem_available_bytes=resources.get("minimum_mem_available_bytes"),
                     prompt_sha256=meta["prompt_sha256"],
                     runtime_configuration_json=json.dumps(meta["runtime_configuration"], ensure_ascii=False))
         for column, key in (("input_tokens_status", "input_tokens"), ("output_tokens_status", "output_tokens"),
@@ -410,6 +443,8 @@ def main(argv=None):
     report = {"metadata": {"created_at": time.time(), "model_id": model, "model_version": version,
               "model_launch_sha256": (snapshot["models"]["llm"].get("launch_sha256") if snapshot else None),
               "endpoint_mode": endpoint_mode, "request_url": endpoint_url,
+              "manager_resident_mode": info.get("resident_mode") if manager_mode else None,
+              "manager_max_resident_models": (info.get("max_resident_models") if manager_mode else None),
               "stream": bool(args.stream), "max_tokens": args.max_tokens,
               "temperature": args.temperature, "json_response": bool(args.json_response),
               "repeat": args.repeat, "warmup": args.warmup, "cold_each": args.cold_each,

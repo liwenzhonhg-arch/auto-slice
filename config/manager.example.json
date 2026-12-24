@@ -10,6 +10,9 @@
   "request_timeout": 600,
   "drain_seconds": 30,
   "lease_seconds": 120,
+  "resident_mode": "serial",
+  "max_resident_models": 2,
+  "memory_reserve_bytes": 1073741824,
   "external_process_names": ["flashcli"],
   "models": {
     "asr": {

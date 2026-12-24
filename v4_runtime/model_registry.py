@@ -84,6 +84,9 @@ class ModelRegistry:
             raise ValueError("Invalid model registry ID")
         if not all(isinstance(model.get(k), str) and model[k].strip() for k in ("model_id", "revision")):
             raise ValueError(f"{key}: model_id and revision are required")
+        if "resident_peak_bytes" in model and (type(model["resident_peak_bytes"]) is not int
+                                                or model["resident_peak_bytes"] <= 0):
+            raise ValueError(f"{key}: resident_peak_bytes must be a positive integer")
         argv = model.get("argv")
         if not isinstance(argv, list) or not argv or any(not isinstance(a, str) or not a or "\0" in a for a in argv):
             raise ValueError(f"{key}: argv must be a nonempty string array")
@@ -110,10 +113,12 @@ class ModelRegistry:
         flags, app_keys = set(), set()
         for name, spec in specs.items():
             if (not isinstance(name, str) or not IDENTIFIER.fullmatch(name) or not isinstance(spec, dict)
-                    or set(spec) - {"type", "default", "min", "max", "choices", "flag", "app"}
+                    or set(spec) - {"type", "default", "min", "max", "choices", "flag", "app", "switch"}
                     or spec.get("type") not in ("int", "float", "bool", "string") or "default" not in spec
                     or ("flag" in spec) == ("app" in spec)):
                 raise ValueError(f"{key}: invalid parameter definition")
+            if "switch" in spec and (spec["switch"] is not True or "flag" not in spec or spec["type"] != "bool"):
+                raise ValueError(f"{key}: switch parameters must be boolean launch flags")
             if "choices" in spec and (not isinstance(spec["choices"], list) or not spec["choices"]):
                 raise ValueError(f"{key}: invalid choices for {name}")
             for bound in ("min", "max"):
@@ -217,7 +222,11 @@ class ModelRegistry:
         for name, spec in specs.items():
             if "flag" in spec:
                 value = params[name]
-                argv.extend([spec["flag"], str(value).lower() if type(value) is bool else str(value)])
+                if spec.get("switch"):
+                    if value:
+                        argv.append(spec["flag"])
+                else:
+                    argv.extend([spec["flag"], str(value).lower() if type(value) is bool else str(value)])
         launch = {"argv": argv, "runtime_env": self.runtime_env}
         if pins:
             launch["weights_sha256"] = [sha for _, sha in pins]
@@ -235,6 +244,7 @@ class ModelRegistry:
         return [{"id": key, "role": entry["role"], "model_id": entry["model"]["model_id"],
                  "revision": entry["model"]["revision"], "default": key == entry["role"],
                  "weights_pinned": bool(entry["pins"]), "parameters": entry["specs"],
+                 "resident_peak_bytes": entry["model"].get("resident_peak_bytes"),
                  "weights_status": ("not_configured" if not entry["pins"] else "available"
                                     if all(p.is_file() for p, _ in entry["pins"]) else "unavailable"),
                  "serve_configured": True if "serve" in entry["model"]["argv"] else None}

@@ -1,0 +1,13 @@
+{
+  "models": {
+    "asr": {"id": "asr"},
+    "llm": {"id": "llm-qwen3-8b-101", "parameters": {"accuracy": 0.99, "sequence": 4096, "thinking": false}},
+    "embedding": {"id": "embedding-qwen3-8b-101", "parameters": {"accuracy": 0.99}}
+  },
+  "stages": {
+    "correction": {"id": "llm-qwen3-8b-101", "parameters": {"accuracy": 0.99, "sequence": 4096, "thinking": false, "tokens": 512}},
+    "plan": {"id": "embedding-qwen3-8b-101", "parameters": {"accuracy": 0.99}},
+    "describe": {"id": "llm-qwen3-8b-101", "parameters": {"accuracy": 0.99, "sequence": 4096, "thinking": false, "tokens": 512}},
+    "titles": {"id": "llm-qwen3-8b-101", "parameters": {"accuracy": 0.99, "sequence": 4096, "thinking": false, "tokens": 256}}
+  }
+}

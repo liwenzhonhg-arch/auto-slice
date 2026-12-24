@@ -3,6 +3,7 @@
 Linux only. All model commands come from the host configuration.
 """
 import argparse
+from collections import OrderedDict
 import fcntl
 import hashlib
 import hmac
@@ -114,6 +115,15 @@ def read_config(path):
         if type(value) not in (int, float) or not 0 < value <= 86400:
             raise ValueError("Invalid " + key)
         cfg[key] = value
+    cfg["resident_mode"] = cfg.get("resident_mode", "serial")
+    if cfg["resident_mode"] not in ("serial", "resident"):
+        raise ValueError("resident_mode must be serial or resident")
+    cfg["max_resident_models"] = cfg.get("max_resident_models", 2)
+    if type(cfg["max_resident_models"]) is not int or not 1 <= cfg["max_resident_models"] <= len(ROLES):
+        raise ValueError("max_resident_models must be between 1 and 3")
+    cfg["memory_reserve_bytes"] = cfg.get("memory_reserve_bytes", 1024 * 1024 * 1024)
+    if type(cfg["memory_reserve_bytes"]) is not int or cfg["memory_reserve_bytes"] < 0:
+        raise ValueError("memory_reserve_bytes must be a nonnegative integer")
     state = Path(cfg.get("state_dir", "~/.local/state/auto-slice-v4")).expanduser()
     cfg["state_dir"] = (path.parent / state).resolve() if not state.is_absolute() else state.resolve()
     token = os.environ.get("AUTOSLICE_MANAGER_TOKEN")
@@ -225,6 +235,7 @@ class Controller:
         self.bindings = {}
         self.proc = None
         self.identity = None
+        self.residents = OrderedDict()
         self.log_handle = None
         self.last_role = None
         self.last_model = None
@@ -243,32 +254,120 @@ class Controller:
         if not self.owned_path.exists():
             return
         saved = json.loads(self.owned_path.read_text(encoding="utf-8"))
-        ident = saved["identity"]
-        if same_process(ident):
-            if ident["uid"] != os.getuid() or ident["group"] != ident["pid"] or ident["session"] != ident["pid"]:
-                raise RuntimeError("Invalid saved process identity; manual inspection required")
-            self.identity = ident
-            self.role = saved["role"]
+        records = saved.get("models") if isinstance(saved, dict) else None
+        if records is None:
+            records = [saved]
+        for row in records:
+            ident = row.get("identity")
+            if same_process(ident):
+                if ident["uid"] != os.getuid() or ident["group"] != ident["pid"] or ident["session"] != ident["pid"]:
+                    raise RuntimeError("Invalid saved process identity; manual inspection required")
+                self.residents[self.process_key(row["role"], {"model_id": str(ident["pid"]),
+                    "revision": "recovery", "launch_sha256": str(ident["start"])})] = {
+                        "role": row["role"], "model": {}, "model_id": None,
+                        "proc": None, "log_handle": None, "identity": ident, "estimate_bytes": None}
+            elif group_processes(ident["pid"]):
+                raise RuntimeError("An unverified process group remains; inspect it before starting the manager")
+        while self.residents:
+            key = next(iter(self.residents))
+            self._select_resident(key)
             self.stop_model("recover")
-        elif group_processes(ident["pid"]):
-            raise RuntimeError("An unverified process group remains; inspect it before starting the manager")
-        else:
-            self.owned_path.unlink()
+        self.owned_path.unlink(missing_ok=True)
 
     def task_stats(self, task):
         return self.stats["by_task"].setdefault(task, {"loads": 0, "load_seconds": 0.0,
             "http_requests": 0, "readiness_probes": 0, "inference_requests": 0,
+            "resident_hits": 0, "resident_fallbacks": 0,
             "readiness_inference_seconds": 0.0,
             "inference_seconds": 0.0, "input_tokens": None, "output_tokens": None})
 
     def sample(self):
         proc = self.proc
         usage = group_usage(proc.pid) if proc else None
+        residents = self.resident_processes()
         if usage:
             self.current_cpu = max(self.current_cpu or 0, usage["cpu_seconds"])
             if self.owner and self.stats:
-                self.stats["peak_model_rss_bytes"] = max(self.stats["peak_model_rss_bytes"] or 0, usage["rss_bytes"])
+                total_rss = sum(row["usage"]["rss_bytes"] for row in residents) or usage["rss_bytes"]
+                self.stats["peak_model_rss_bytes"] = max(self.stats["peak_model_rss_bytes"] or 0, total_rss)
         return usage
+
+    @staticmethod
+    def process_key(role, model):
+        return role, model["model_id"], model["revision"], model["launch_sha256"]
+
+    def resident_processes(self):
+        rows, seen = [], set()
+        for record in tuple(self.residents.values()):
+            ident = record.get("identity")
+            if ident and ident["pid"] not in seen and same_process(ident):
+                usage = group_usage(ident["pid"])
+                if usage:
+                    rows.append(dict(role=record["role"], model_id=record.get("model_id"),
+                                     pid=ident["pid"], usage=usage,
+                                     estimate_bytes=record.get("estimate_bytes")))
+                    seen.add(ident["pid"])
+        if self.identity and self.identity["pid"] not in seen and same_process(self.identity):
+            usage = group_usage(self.identity["pid"])
+            if usage:
+                model = self.active_model or {}
+                rows.append(dict(role=self.role, model_id=model.get("model_id"), pid=self.identity["pid"],
+                                 usage=usage, estimate_bytes=model.get("resident_peak_bytes")))
+        return rows
+
+    def _write_owned(self):
+        records = []
+        for row in self.residents.values():
+            if row.get("identity"):
+                records.append({"role": row["role"], "identity": row["identity"]})
+        if self.identity and self.role and not any(r["identity"]["pid"] == self.identity["pid"] for r in records):
+            records.append({"role": self.role, "identity": self.identity})
+        if records:
+            atomic_json(self.owned_path, {"models": records})
+        else:
+            self.owned_path.unlink(missing_ok=True)
+
+    def _remember_active(self):
+        if not self.identity or not self.active_model:
+            return
+        key = self.process_key(self.role, self.active_model)
+        self.residents[key] = {"role": self.role, "model": self.active_model,
+                               "model_id": self.active_model["model_id"],
+                               "estimate_bytes": self.active_model.get("resident_peak_bytes"),
+                               "proc": self.proc, "log_handle": self.log_handle,
+                               "identity": self.identity, "ready_at": self.ready_at}
+        self.residents.move_to_end(key)
+        self._write_owned()
+
+    def _select_resident(self, key):
+        row = self.residents[key]
+        self.proc, self.log_handle = row["proc"], row["log_handle"]
+        self.identity, self.role, self.active_model = row["identity"], row["role"], row["model"]
+        self.ready_at = row.get("ready_at")
+        self.residents.move_to_end(key)
+
+    def stop_all_models(self, reason):
+        while self.residents:
+            key = next(iter(self.residents))
+            self._select_resident(key)
+            self.stop_model(reason)
+        if self.identity:
+            self.stop_model(reason)
+
+    def resident_admission(self, model):
+        estimate = model.get("resident_peak_bytes")
+        available = mem_available_bytes()
+        if type(estimate) is not int or estimate <= 0 or available is None:
+            return False
+        current = {p["pid"]: p["usage"]["rss_bytes"] for p in self.resident_processes()}
+        growth = estimate
+        for row in self.residents.values():
+            peak = row.get("estimate_bytes")
+            ident = row.get("identity")
+            if type(peak) is not int or peak <= 0 or not ident:
+                return False
+            growth += max(0, peak - current.get(ident["pid"], 0))
+        return available >= self.cfg["memory_reserve_bytes"] + growth
 
     def stop_model(self, reason):
         previous = self.operation
@@ -317,10 +416,14 @@ class Controller:
             self.proc.poll()
         if self.log_handle:
             self.log_handle.close()
+        stopped_pid = ident["pid"]
+        for key, row in list(self.residents.items()):
+            if row.get("identity", {}).get("pid") == stopped_pid:
+                self.residents.pop(key)
         self.proc = self.log_handle = self.identity = self.role = None
         self.active_model = None
         self.ready_at = None
-        self.owned_path.unlink(missing_ok=True)
+        self._write_owned()
         if self.owner and self.stats:
             self.stats["unload_seconds"] += elapsed
             if self.current_cpu is not None:
@@ -329,11 +432,17 @@ class Controller:
         self.event("unload", role=role, seconds=elapsed, reason=reason)
 
     def check_external(self, owned_group=None, owned_role=None):
-        found = external_processes(self.cfg["external_process_names"], owned_group)
+        owned_groups = {row["identity"]["pid"] for row in self.residents.values() if row.get("identity")}
+        if owned_group:
+            owned_groups.add(owned_group)
+        found = external_processes(self.cfg["external_process_names"], owned_groups)
         if found:
             raise ManagerError(409, "External FlashRT serving processes detected: " + json.dumps(found))
+        owned_roles = {row["role"] for row in self.residents.values()}
+        if owned_role:
+            owned_roles.add(owned_role)
         for role, model in self.cfg["models"].items():
-            if role == owned_role:
+            if role in owned_roles:
                 continue
             url = urlsplit(model["base_url"])
             try:
@@ -436,6 +545,53 @@ class Controller:
     def _ensure(self, role, task=None):
         model = self.resolve_task_model(role, task)
         identity = (role, model["model_id"], model["revision"], model["launch_sha256"])
+        if self.cfg["resident_mode"] == "resident":
+            self._remember_active()
+            if identity in self.residents:
+                self._select_resident(identity)
+                if self.proc and self.proc.poll() is None and same_process(self.identity):
+                    if time.monotonic() - self.last_external_check > 2:
+                        try:
+                            self.check_external(self.proc.pid, self.role)
+                        except ManagerError:
+                            self.stop_all_models("external_resource_detected")
+                            raise
+                        self.last_external_check = time.monotonic()
+                    self.active_model = model
+                    self.residents[identity]["model"] = model
+                    return
+                self.stop_model("process_exited")
+            if not self.resident_admission(model):
+                self.stop_all_models("resident_memory_fallback")
+                if self.owner and self.stats:
+                    self.stats["resident_fallbacks"] += 1
+                    if task:
+                        self.task_stats(task)["resident_fallbacks"] += 1
+                self.event("resident_fallback", task, role=role, reason="memory estimate or MemAvailable budget")
+                estimate = model.get("resident_peak_bytes")
+                available = mem_available_bytes()
+                if (type(estimate) is int and estimate > 0 and available is not None
+                        and available < self.cfg["memory_reserve_bytes"] + estimate):
+                    self.event("resident_rejected", task, role=role,
+                               available_bytes=available, estimate_bytes=estimate,
+                               reserve_bytes=self.cfg["memory_reserve_bytes"])
+                    raise ManagerError(503, "Insufficient MemAvailable for the model and configured reserve")
+                return self._start_model(role, task, model, identity, keep_resident=False)
+            # A role has one configured endpoint, so two identities for that role cannot coexist.
+            for key, row in list(self.residents.items()):
+                if row["role"] == role:
+                    self._select_resident(key)
+                    self.stop_model("resident_same_role_switch")
+            while len(self.residents) >= self.cfg["max_resident_models"]:
+                key = next(iter(self.residents))
+                self._select_resident(key)
+                self.stop_model("resident_capacity")
+            return self._start_model(role, task, model, identity, keep_resident=True)
+        if self.residents:
+            self.stop_all_models("serial_policy")
+        return self._ensure_single(role, task, model, identity)
+
+    def _ensure_single(self, role, task, model, identity):
         active = self.active_model
         active_identity = ((self.role, active["model_id"], active["revision"], active["launch_sha256"])
                            if active else None)
@@ -449,10 +605,11 @@ class Controller:
                 self.last_external_check = time.monotonic()
             self.active_model = model
             return
-        self.operation = {"state": "switching" if self.identity else "loading", "role": role,
-                          "started_at": time.time(), "task": task}
         if self.identity:
             self.stop_model("switch" if active_identity != identity else "process_exited")
+        return self._start_model(role, task, model, identity, keep_resident=False)
+
+    def _start_model(self, role, task, model, identity, keep_resident):
         self.operation = {"state": "loading", "role": role, "started_at": time.time(), "task": task}
         self.check_external()
         start = time.monotonic()
@@ -469,7 +626,7 @@ class Controller:
         self.proc, self.log_handle, self.role, self.active_model = proc, log, role, model
         try:
             self.identity = fingerprint(proc.pid)
-            atomic_json(self.owned_path, {"role": role, "identity": self.identity})
+            self._write_owned()
             deadline = start + self.cfg["startup_timeout"]
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
@@ -492,6 +649,8 @@ class Controller:
                     self.last_model = identity
                     self.event("load", task, role=role, model_id=model["model_id"],
                                launch_sha256=model["launch_sha256"], seconds=elapsed, usage=group_usage(proc.pid))
+                    if keep_resident:
+                        self._remember_active()
                     return
                 time.sleep(.1)
             raise ManagerError(503, f"{role} did not become ready before the startup timeout")
@@ -510,7 +669,7 @@ class Controller:
 
     def expire(self):
         if self.owner and time.monotonic() >= self.deadline:
-            self.stop_model("lease_expired")
+            self.stop_all_models("lease_expired")
             self.event("lease_expired")
             self.owner = self.last_role = self.last_model = None
             self.bindings.clear()
@@ -536,6 +695,7 @@ class Controller:
                 self.stats = {"loads": 0, "switches": 0, "load_seconds": 0.0, "unload_seconds": 0.0,
                               "inference_seconds": 0.0, "http_requests": 0, "input_tokens": None,
                               "output_tokens": None, "peak_model_rss_bytes": None,
+                              "resident_hits": 0, "resident_fallbacks": 0,
                               "model_cpu_seconds_sampled": None, "readiness_probes": 0,
                               "readiness_inference_seconds": 0.0,
                               "inference_requests": 0, "by_task": {}}
@@ -548,7 +708,16 @@ class Controller:
     def activate(self, session, task, role):
         with self.lock:
             self.require_owner(session)
+            model = self.resolve_task_model(role, task)
+            key = self.process_key(role, model)
+            resident = self.residents.get(key) if self.cfg["resident_mode"] == "resident" else None
+            resident_pid = resident["identity"]["pid"] if resident and resident.get("identity") else None
             self.ensure(role, task)
+            if resident_pid and self.identity and self.identity["pid"] == resident_pid:
+                self.stats["resident_hits"] += 1
+                if task:
+                    self.task_stats(task)["resident_hits"] += 1
+                self.event("resident_hit", task, role=role, model_id=model["model_id"])
             self.touch()
             return {"role": role}
 
@@ -577,7 +746,7 @@ class Controller:
     def release(self, session):
         with self.lock:
             self.require_owner(session)
-            self.stop_model("lease_released")
+            self.stop_all_models("lease_released")
             self.event("lease_released")
             result = dict(self.stats)
             self.owner = self.last_role = self.last_model = None
@@ -644,10 +813,12 @@ class Controller:
         proc = self.proc
         info = process_info(proc.pid) if proc else None
         running = bool(info and info["state"] != "Z" and self.identity and same_process(self.identity))
-        external = external_processes(self.cfg["external_process_names"], proc.pid if running else None)
+        owned_groups = {row["pid"] for row in self.resident_processes()}
+        external = external_processes(self.cfg["external_process_names"], owned_groups)
         listeners = []
+        owned_roles = {row["role"] for row in self.resident_processes()}
         for role, model in self.cfg["models"].items():
-            if role == self.role:
+            if role in owned_roles:
                 continue
             url = urlsplit(model["base_url"])
             try:
@@ -664,6 +835,9 @@ class Controller:
                                   "ready_last_confirmed_at": self.ready_at if running else None},
                 "external_processes": external,
                 "external_listeners": listeners,
+                "resident_mode": self.cfg["resident_mode"],
+                "max_resident_models": self.cfg["max_resident_models"],
+                "resident_processes": self.resident_processes(),
                 "models": {r: {k: v for k, v in self.registry.resolve(r)["public"].items()
                                if k in ("model_id", "revision", "launch_sha256")}
                            for r in ROLES},
@@ -679,12 +853,13 @@ class Controller:
         return {"role": self.role if running else None,
                 "pid": proc.pid if proc and running else None,
                 "process_usage": group_usage(proc.pid) if proc and running else None,
+                "resident_processes": self.resident_processes(),
                 "system_memory": {"mem_available_bytes": mem_available_bytes()},
                 "sampled_at": time.time()}
 
     def close(self):
         with self.lock:
-            self.stop_model("manager_shutdown")
+            self.stop_all_models("manager_shutdown")
             self.pid_path.unlink(missing_ok=True)
             fcntl.flock(self.lock_file, fcntl.LOCK_UN)
             self.lock_file.close()

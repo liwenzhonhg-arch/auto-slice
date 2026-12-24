@@ -185,10 +185,77 @@ class V4Integration(unittest.TestCase):
         self.assertFalse(errors)
         result = self.client.release()
         self.assertEqual(result["loads"], 2)
+        self.assertEqual(result["resident_hits"], 0)
         self.assertEqual(result["switches"], 1)
         self.assertGreater(result["inference_seconds"], .9)
         self.assertEqual(result["by_task"]["a" * 20]["output_tokens"], 10)
         self.assert_exclusive()
+
+    def test_resident_llm_and_embedding_are_reused_and_released(self):
+        self.stop_manager()
+        self.config.update(resident_mode="resident", max_resident_models=2, memory_reserve_bytes=0)
+        for role in ("llm", "embedding"):
+            self.config["models"][role]["resident_peak_bytes"] = 1
+            self.config["models"][role]["argv"].append("--allow-resident")
+        self.start_manager()
+        self.client.acquire()
+        llm_task, plan_task = "a" * 20, "b" * 20
+        self.client.bind(llm_task, self.client.validate())
+        self.client.bind(plan_task, self.client.validate())
+        self.client.activate("llm", llm_task, 8)
+        self.client.activate("embedding", plan_task, 8)
+        status = self.client.request("/v1/status")
+        self.assertEqual(status["resident_mode"], "resident")
+        self.assertEqual({row["role"] for row in status["resident_processes"]}, {"llm", "embedding"})
+        before = len([row for row in self.rows() if row["kind"] == "start"])
+        self.client.activate("llm", llm_task, 8)
+        self.assertEqual(len([row for row in self.rows() if row["kind"] == "start"]), before)
+        result = self.client.release()
+        self.assertEqual(result["loads"], 2)
+        self.assertFalse([row for row in self.rows() if row["kind"] == "overlap"])
+        self.assertEqual(len([row for row in self.rows() if row["kind"] == "start"]),
+                         len([row for row in self.rows() if row["kind"] == "stop"]))
+
+    def test_resident_mode_refuses_single_model_below_reserved_memory(self):
+        self.stop_manager()
+        self.config.update(resident_mode="resident", max_resident_models=2,
+                           memory_reserve_bytes=10**15)
+        for role in ("llm", "embedding"):
+            self.config["models"][role]["resident_peak_bytes"] = 1
+        self.start_manager()
+        self.client.acquire()
+        self.client.bind("a" * 20, self.client.validate())
+        with self.assertRaises(ManagerClientError) as error:
+            self.client.activate("llm", "a" * 20, 8)
+        self.assertEqual(error.exception.status, 503)
+        status = self.client.request("/v1/status")
+        self.assertEqual(status["resident_processes"], [])
+        result = self.client.release()
+        self.assertEqual(result["resident_fallbacks"], 1)
+        events = [json.loads(line) for line in (self.root / "state" / "events.jsonl").read_text().splitlines()]
+        self.assertTrue(any(row["kind"] == "resident_rejected" for row in events))
+        self.assertFalse([row for row in self.rows() if row["kind"] == "start"])
+
+    def test_manager_restart_recovers_all_resident_process_groups(self):
+        self.stop_manager()
+        self.config.update(resident_mode="resident", max_resident_models=2, memory_reserve_bytes=0)
+        for role in ("llm", "embedding"):
+            self.config["models"][role]["resident_peak_bytes"] = 1
+            self.config["models"][role]["argv"].append("--allow-resident")
+        self.start_manager()
+        self.client.acquire()
+        self.client.bind("a" * 20, self.client.validate())
+        self.client.bind("b" * 20, self.client.validate())
+        self.client.activate("llm", "a" * 20, 8)
+        self.client.activate("embedding", "b" * 20, 8)
+        pids = {row["pid"] for row in self.client.request("/v1/status")["resident_processes"]}
+        self.proc.kill()
+        self.proc.wait(timeout=5)
+        self.proc = None
+        self.start_manager()
+        stopped = {row["pid"] for row in self.rows() if row["kind"] == "stop"}
+        self.assertTrue(pids <= stopped, (pids, stopped))
+        self.assertEqual(self.client.request("/v1/status")["resident_processes"], [])
 
     def test_switch_failure_and_recovery(self):
         self.stop_manager()
