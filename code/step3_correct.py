@@ -1,6 +1,7 @@
 """Conservative terminology correction with resumable, validated batches."""
 import difflib
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -10,6 +11,7 @@ from flashrt_client import RequestError, ResponseError
 from llm import chat, fit_text, fits, ContextLimitError
 from metrics import record
 from state import write_json, write_text
+from glossary_cache import identity as glossary_identity
 
 DOMAINS = {
     "general": "通用视频、访谈、会议和知识分享",
@@ -146,11 +148,35 @@ def incremental_prompt(batch, context, terms, topic):
 输出 JSON：{{"edits":[{{"sentence_id":编号,"original":"原文片段","replacement":"修正片段"}}]}}"""
 
 
+def term_matches(text, term):
+    folded, value = text.casefold(), term.casefold()
+    if value and value in folded:
+        return True
+    hint = re.fullmatch(r"ASR候选：(.+?) 可能是 (.+)", term)
+    values = list(hint.groups()) if hint else [term]
+    for candidate in values:
+        pieces = re.findall(r"[a-z0-9][a-z0-9_.+/-]*|[\u3400-\u9fff]{2,}", candidate.casefold())
+        if any(len(piece) >= 2 and piece in folded for piece in pieces):
+            return True
+        if len(candidate) >= 4:
+            for token in re.findall(r"[a-z0-9][a-z0-9_.+/-]*|[\u3400-\u9fff]{3,}", folded):
+                if difflib.SequenceMatcher(None, candidate.casefold(), token).ratio() >= 0.82:
+                    return True
+    return False
+
+
+def select_batch_terms(batch, context, terms):
+    text = context + "\n" + "\n".join(row["text"] for row in batch)
+    return [term for term in terms if term_matches(text, term)]
+
+
 def fix_batch(batch, previous, terms, topic, strategy=None):
     strategy = strategy or config._cfg["correction_mode"]
     incremental = strategy == "optimized"
     make_prompt = incremental_prompt if incremental else correction_prompt
-    selected = list(terms)
+    selected = select_batch_terms(batch, previous, terms) if incremental else list(terms)
+    if incremental:
+        record("correction_terms_selected", batch_size=len(batch), candidates=len(terms), selected=len(selected))
     system = SYS_OPTIMIZED if incremental else SYS
     fits_prompt = lambda context: make_prompt(batch, context, selected, topic)
     while selected and not fits(fits_prompt(""), system, append_json_instruction=not incremental):
@@ -167,29 +193,83 @@ def fix_batch(batch, previous, terms, topic, strategy=None):
     return fixed
 
 
-def main(work):
-    work = Path(work)
-    body = [json.loads(l) for l in (work / "body.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
-    if not body or config._cfg["correction_mode"] == "off":
-        rows = [dict(s, raw=s["text"], raw0=s["text"]) for s in body]
-        write_text(work / "body_fixed.jsonl", "\n".join(json.dumps(s, ensure_ascii=False) for s in rows))
-        write_text(work / "corrections.txt", "")
-        write_json(work / "glossary.json", {"topic": "correction disabled", "terms": []})
-        record("correction_skipped", reason="no speech" if not body else "mode off", sentences=len(rows))
-        return
-    gpath = work / "glossary.json"
-    if gpath.exists():
-        g = validate_glossary(json.loads(gpath.read_text(encoding="utf-8")))
+def glossary_sample(body, max_bytes, max_chars=5000):
+    if max_bytes <= 0 or not body:
+        return [], 0
+    total = sum(len(row["text"].encode("utf-8")) for row in body)
+    if total <= max_bytes and sum(len(row["text"]) for row in body) <= max_chars:
+        return list(body), total
+    avg_bytes = max(1, total // len(body))
+    total_chars = sum(len(row["text"]) for row in body)
+    avg_chars = max(1, total_chars // len(body))
+    count = min(len(body), max(1, max_bytes // avg_bytes), max(1, max_chars // avg_chars))
+    if count == 1:
+        indexes = [len(body) // 2]
     else:
-        def glossary_prompt(sample):
-            return f"""以下是{DOMAINS[config._cfg['correction_domain']]}的语音识别文本。
+        indexes = sorted({round(i * (len(body) - 1) / (count - 1)) for i in range(count)})
+    selected, used_bytes, used_chars = [], 0, 0
+    for index in indexes:
+        row = body[index]
+        size, chars = len(row["text"].encode("utf-8")), len(row["text"])
+        if used_bytes + size <= max_bytes and used_chars + chars <= max_chars:
+            selected.append(row)
+            used_bytes += size
+            used_chars += chars
+    return selected, used_bytes
+
+
+def ensure_glossary(work, body):
+    gpath = work / "glossary.json"
+    ipath = work / "glossary_identity.json"
+    model = json.loads(os.environ["AUTOSLICE_V4_GLOSSARY_MODEL"]) if os.environ.get("AUTOSLICE_V4_GLOSSARY_MODEL") else None
+    expected_identity = glossary_identity(work, model)
+    if gpath.exists() and ipath.exists():
+        try:
+            if json.loads(ipath.read_text(encoding="utf-8")) == expected_identity:
+                return validate_glossary(json.loads(gpath.read_text(encoding="utf-8")))
+        except (ValueError, OSError):
+            pass
+    def glossary_prompt(sample):
+        return f"""以下是{DOMAINS[config._cfg['correction_domain']]}的语音识别文本。
 判断主题并列出可能出现的专业术语和专有名称，保留中英文的正确写法，最多40个。
 识别文本：
 {sample}
 只输出JSON：{{"topic":"...","terms":["..."]}}"""
-        sample = fit_text("".join(s["text"] for s in body)[:5000], glossary_prompt, SYS)
-        g = chat(glossary_prompt(sample), SYS, validate=validate_glossary, operation="glossary")
-        write_json(gpath, g)
+    fixed = len(SYS.encode("utf-8")) + len(glossary_prompt("").encode("utf-8"))
+    available = max(0, config._cfg["llm_context_limit"] - config._cfg["llm_max_tokens"] - 128 - fixed)
+    sample_rows, sample_bytes = glossary_sample(body, available)
+    if not sample_rows:
+        raise ContextLimitError("No complete sentence fits the glossary input budget")
+    sample = "\n".join(row["text"] for row in sample_rows)
+    record("glossary_sampling", total_sentences=len(body), sampled_sentences=len(sample_rows),
+           sample_characters=len(sample), sample_bytes=sample_bytes)
+    glossary = chat(glossary_prompt(sample), SYS, validate=validate_glossary, operation="glossary")
+    write_json(gpath, glossary)
+    write_json(ipath, expected_identity)
+    return glossary
+
+
+def main(work, phase="all"):
+    if phase not in ("all", "glossary", "correction"):
+        raise ValueError("Unknown correction phase")
+    work = Path(work)
+    body = [json.loads(l) for l in (work / "body.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
+    if phase == "glossary":
+        if not body or config._cfg["correction_mode"] == "off":
+            write_json(work / "glossary.json", {"topic": "correction disabled", "terms": []})
+            record("correction_skipped", reason="no speech" if not body else "mode off", sentences=len(body))
+            return
+        ensure_glossary(work, body)
+        return
+    if not body or config._cfg["correction_mode"] == "off":
+        rows = [dict(s, raw=s["text"], raw0=s["text"]) for s in body]
+        write_text(work / "body_fixed.jsonl", "\n".join(json.dumps(s, ensure_ascii=False) for s in rows))
+        write_text(work / "corrections.txt", "")
+        if not (work / "glossary.json").exists():
+            write_json(work / "glossary.json", {"topic": "correction disabled", "terms": []})
+        record("correction_skipped", reason="no speech" if not body else "mode off", sentences=len(rows))
+        return
+    g = ensure_glossary(work, body)
     terms = list(dict.fromkeys(config.correction_terms() + g["terms"][:40]))
     fixes = {}
     if config._cfg["correction_domain"] == "medical":
@@ -244,7 +324,9 @@ def main(work):
                 record("correction_failure", ids=[s["id"] for s in batch], reason=str(exc))
                 raise
             failure = exc
-            if optimized:
+            capacity_failure = (isinstance(exc, ContextLimitError)
+                                or isinstance(exc, RequestError) and exc.status in (413, 422))
+            if optimized and not capacity_failure:
                 batch_degraded = True
                 record("correction_optimized_fallback", ids=[s["id"] for s in batch], reason=str(exc),
                        next_strategy="standard")
@@ -282,12 +364,15 @@ def main(work):
             if adaptive:
                 size = effective_size
             batch = prepared[len(out):len(out) + size]
+            previous = "".join(x["text"] for x in out[-2:])
             prompt = incremental_prompt if optimized else correction_prompt
+            selected = select_batch_terms(batch, previous, terms) if optimized else terms
             system = SYS_OPTIMIZED if optimized else SYS
             while len(batch) > 1 and not fits(
-                    prompt(batch, "", terms, g["topic"]), system,
+                    prompt(batch, "", selected, g["topic"]), system,
                     append_json_instruction=not optimized):
                 batch = batch[:max(1, len(batch) // 2)]
+                selected = select_batch_terms(batch, previous, terms) if optimized else terms
             if len(batch) < min(size, len(prepared) - len(out)):
                 record("correction_budget", batch_size=len(batch), reason="context budget")
                 batch_degraded = True
@@ -295,7 +380,6 @@ def main(work):
                     record("correction_batch_adapted", previous_size=effective_size, next_size=len(batch),
                            reason="context budget")
                     effective_size = len(batch)
-            previous = "".join(x["text"] for x in out[-2:])
             texts = corrected(batch, previous)
             if config._cfg["correction_output"] == "sparse" and all(s["text"] == t for s, t in zip(batch, texts)):
                 record("correction_empty", ids=[s["id"] for s in batch], reason="review for missed corrections")
@@ -305,6 +389,11 @@ def main(work):
                 ok = ratio >= 0.7 and abs(len(new) - len(old)) <= max(6, 0.15 * len(old)) and safe_edit(old, new)
                 if not ok:
                     record("correction_rejected", id=s["id"], reason="conservative edit check")
+                    review = work / "correction_review.jsonl"
+                    with review.open("a", encoding="utf-8") as review_file:
+                        review_file.write(json.dumps({"id": s["id"], "raw": s["raw0"],
+                                                      "candidate": new, "reason": "conservative edit check"},
+                                                     ensure_ascii=False) + "\n")
                 row = dict(s, raw=s["raw0"], text=new if ok else old)
                 out.append(row)
                 f.write(json.dumps(row, ensure_ascii=False) + "\n")
@@ -329,4 +418,4 @@ def main(work):
 
 
 if __name__ == "__main__":
-    main(sys.argv[1])
+    main(sys.argv[1], sys.argv[2] if len(sys.argv) > 2 else "all")

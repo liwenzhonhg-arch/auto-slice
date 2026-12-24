@@ -22,6 +22,7 @@ from .processes import (fingerprint, group_processes, group_usage, member_identi
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "code"))
 from state import digest_data, write_json
+from glossary_cache import identity as glossary_identity
 from source_identity import check_snapshot, file_snapshot
 
 STOP = threading.Event()
@@ -140,9 +141,12 @@ def safe_stem(path):
 
 
 def configure_models(client, info):
+    import config as app_config
     for role, model in info["models"].items():
         prefix = "FLASHRT_" + role.upper() + "_"
-        os.environ[prefix + "BASE_URL"] = client.url + "/" + role
+        endpoint = client.url + "/" + role
+        os.environ[prefix + "BASE_URL"] = endpoint
+        app_config._cfg[role + "_base_url"] = endpoint
         os.environ[prefix + "MODEL"] = model["model_id"]
         os.environ[prefix + "BUNDLE"] = model["revision"]
         os.environ[prefix + "LAUNCH_SHA256"] = model["launch_sha256"]
@@ -278,6 +282,20 @@ def completed_valid(task, run):
         return False
 
 
+def valid_glossary(path, task, config):
+    try:
+        value = read(path / "glossary.json")
+        model = model_for_phase(task["model_snapshot"], "glossary")
+        expected = glossary_identity(path, model)
+        stored = read(path / "glossary_identity.json")
+        return (stored == expected
+                and isinstance(value.get("topic"), str) and bool(value["topic"].strip())
+                and isinstance(value.get("terms"), list)
+                and all(isinstance(term, str) and term.strip() for term in value["terms"]))
+    except (OSError, ValueError, KeyError, AttributeError):
+        return False
+
+
 def needed_role(task, phase, run, config):
     work, out, source = work_dir(task), Path(task["out"]), Path(task["source"])
     def valid(n):
@@ -287,6 +305,9 @@ def needed_role(task, phase, run, config):
         return p.is_file() and p.stat().st_size > 0
     if phase == "asr" and not valid(1):
         return "asr"
+    if (phase == "glossary" and not valid_glossary(work, task, config) and nonempty("body.jsonl")
+            and config._cfg["correction_mode"] != "off"):
+        return "llm"
     if phase == "correction" and not valid(3) and nonempty("body.jsonl") and config._cfg["correction_mode"] != "off":
         return "llm"
     if phase == "plan" and not run.valid_plan(work) and nonempty("body_fixed.jsonl"):
@@ -319,6 +340,8 @@ def preview_decision(task, phase, run, config):
         return "cached" if valid(1) else "local"
     if phase == "asr":
         return "cached" if valid(1) else "model"
+    if phase == "glossary":
+        return "cached" if valid_glossary(work, task, config) or config._cfg["correction_mode"] == "off" else "model"
     if phase == "correction":
         if valid(3):
             return "cached"
@@ -364,6 +387,8 @@ def command_for(phase, jf, task):
     if phase == "titles":
         return [sys.executable, str(ROOT / "code" / "prepare_titles_v4.py"),
                 str(work_dir(task)), task["out"]]
+    if phase == "glossary":
+        return [sys.executable, str(ROOT / "code" / "step3_correct.py"), str(work_dir(task)), "glossary"]
     if phase == "prepare" and task.get("reuse_from") and not (work_dir(task) / "job_state.json").exists():
         base += ["--reuse-from", task["reuse_from"]]
         if task.get("trust_legacy_runtime_config"):
@@ -660,6 +685,9 @@ class Scheduler:
                 jf = job_file(task, self.meta)
                 env = self.client.environment(snapshot["models"], scope, self.timeout,
                                               stage_model if snapshot.get("stages") else None)
+                glossary_model = model_for_phase(snapshot, "glossary")
+                if glossary_model:
+                    env["AUTOSLICE_V4_GLOSSARY_MODEL"] = json.dumps(glossary_model, allow_nan=False)
                 env.update(PYTHONIOENCODING="utf-8", PYTHONUNBUFFERED="1")
                 if phase == "titles":
                     env.update(FLASHRT_METRICS_PATH=str(work_dir(task) / "metrics.jsonl"), FLASHRT_STAGE="5")
@@ -824,8 +852,21 @@ def run_command(args):
         out = Path(spec["out"])
         state = work_dir(spec) / "job_state.json"
         if state.is_file():
-            if digest_data(read(state)["identity"]) != spec["identity_sha256"]:
-                raise ValueError("Output belongs to a different task configuration; choose a new output directory")
+            old_identity = read(state)["identity"]
+            if digest_data(old_identity) != spec["identity_sha256"]:
+                options = {"timestamps_only": spec["timestamps_only"], "descriptions": spec["descriptions"],
+                           "subtitles": not spec["no_subtitles"], "source_name": spec["source_name"],
+                           "source_id": spec["source_id"]}
+                options.update({key: True for key in ("no_descriptions", "no_titles") if spec.get(key)})
+                with task_models(config, spec["model_snapshot"]):
+                    new_identity = run.identity(Path(spec["source"]), spec["target"], spec["chapter_mode"],
+                                                options, spec["video_sha256"], spec["model_snapshot"])
+                changed = [key for key, value in new_identity.get("stages", {}).items()
+                           if old_identity.get("stages", {}).get(key) != value]
+                changed_inference = [key for key, value in new_identity.get("inference", {}).items()
+                                     if old_identity.get("inference", {}).get(key) != value]
+                raise ValueError("Output belongs to a different task configuration; changed stages=" + str(changed)
+                                 + ", inference=" + str(changed_inference))
         elif out.exists() and any(out.iterdir()):
             raise ValueError("Output is not empty and has no verified job state")
         if args.command == "single" and args.reuse_from:

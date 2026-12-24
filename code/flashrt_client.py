@@ -134,6 +134,8 @@ def _multipart(fields, audio):
 class FlashRTClient:
     def __init__(self, cfg=None):
         self.cfg = cfg or config._cfg
+        self.last_usage = None
+        self.last_prompt_bytes = None
 
     def _request(self, kind, path, data=None, content_type=None):
         base = self.cfg[kind + "_base_url"]
@@ -233,6 +235,8 @@ class FlashRTClient:
     def chat(self, messages, json_mode, operation=None):
         body = {"model": self.cfg["llm_model"], "messages": messages, "stream": False,
                 "max_tokens": self.cfg["llm_max_tokens"]}
+        self.last_prompt_bytes = sum(len(message.get("content", "").encode("utf-8"))
+                                     for message in messages if isinstance(message.get("content"), str))
         if self.cfg["llm_temperature"] is not None:
             body["temperature"] = self.cfg["llm_temperature"]
         response_format = "json_object" if json_mode and self.cfg["llm_response_format"] == "json_object" else "none"
@@ -252,6 +256,8 @@ class FlashRTClient:
         if not isinstance(content, str) or not content.strip():
             raise BusinessResponseError("Chat response has no text content")
         usage = obj.get("usage") if isinstance(obj.get("usage"), dict) else {}
+        self.last_usage = {"input_tokens": usage.get("prompt_tokens"),
+                           "output_tokens": usage.get("completion_tokens")}
         record("llm_usage", operation=operation, model_id=self.cfg["llm_model"], stream=False,
                requested_max_tokens=self.cfg["llm_max_tokens"], input_tokens=usage.get("prompt_tokens"), output_tokens=usage.get("completion_tokens"),
                **performance(obj), finish_reason=choices[0].get("finish_reason"))

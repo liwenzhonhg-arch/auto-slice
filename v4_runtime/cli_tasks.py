@@ -20,7 +20,8 @@ from state import digest_data, write_json
 ROOT = Path(__file__).resolve().parents[1]
 RUN_ID = re.compile(r"[0-9a-f]{12}\Z")
 PHASE_NAMES = {
-    "prepare": "视频及音频预处理", "asr": "语音识别", "correction": "文本纠错",
+    "prepare": "视频及音频预处理", "asr": "语音识别", "glossary": "术语提取",
+    "correction": "文本纠错",
     "plan": "Embedding 语义分章", "describe": "内容导读", "titles": "标题生成",
     "export": "导出结果",
 }

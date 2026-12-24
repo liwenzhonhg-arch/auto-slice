@@ -35,6 +35,10 @@ DEFAULTS = {
     "custom_terms_file": "",
     "llm_max_tokens": 512,
     "llm_context_limit": 4096,
+    "llm_token_budget_mode": "safe-bytes",
+    "llm_context_safety_tokens": 128,
+    "llm_prompt_compaction": False,
+    "llm_chapter_join_summaries": False,
     "llm_response_format": "none",
     "llm_temperature": None,
     "embedding_batch_size": 8,
@@ -102,6 +106,14 @@ def load_config():
         raise ValueError("Retry limits out of range")
     if cfg["llm_response_format"] not in ("none", "json_object"):
         raise ValueError("llm_response_format must be none or json_object")
+    if cfg["llm_token_budget_mode"] not in ("safe-bytes", "usage-calibrated"):
+        raise ValueError("llm_token_budget_mode must be safe-bytes or usage-calibrated")
+    if type(cfg["llm_context_safety_tokens"]) is not int or not 0 <= cfg["llm_context_safety_tokens"] <= 4096:
+        raise ValueError("llm_context_safety_tokens must be between 0 and 4096")
+    if type(cfg["llm_prompt_compaction"]) is not bool:
+        raise ValueError("llm_prompt_compaction must be boolean")
+    if type(cfg["llm_chapter_join_summaries"]) is not bool:
+        raise ValueError("llm_chapter_join_summaries must be boolean")
     if type(cfg["validation_retries"]) is not int or not 0 <= cfg["validation_retries"] <= 3:
         raise ValueError("validation_retries must be between 0 and 3")
     if type(cfg["correction_batch_size"]) is not int or not 1 <= cfg["correction_batch_size"] <= 50:

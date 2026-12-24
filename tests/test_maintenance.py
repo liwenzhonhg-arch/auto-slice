@@ -19,6 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "code"), str(ROOT / "tests")]
 import cache_migration
 import config
+import llm
 import multipart_support
 import run
 import segmenter
@@ -152,6 +153,52 @@ class MaintenanceTests(unittest.TestCase):
             with self.subTest(result=result), self.assertRaises(ResponseError):
                 correction.validate_edits(result, batch)
 
+    def test_usage_calibration_is_optional_model_scoped_and_reserves_output(self):
+        llm.reset_usage_calibration()
+        self.addCleanup(llm.reset_usage_calibration)
+        config._cfg.update(llm_context_limit=750, llm_max_tokens=200,
+                           llm_context_safety_tokens=128, llm_token_budget_mode="safe-bytes",
+                           llm_prompt_compaction=False, llm_response_format="none",
+                           llm_model="mock-qwen", llm_bundle="mock-v1", llm_launch_sha256="launch-a")
+        prompt = "中" * 200
+        self.assertFalse(llm.fits(prompt, ""))
+        config._cfg["llm_token_budget_mode"] = "usage-calibrated"
+        self.assertFalse(llm.fits(prompt, ""), "calibration must not be invented before a real usage sample")
+        llm.observe_usage(len((prompt + llm.JSON_INSTRUCTION).encode("utf-8")), 120, "test")
+        self.assertTrue(llm.fits(prompt, ""), "a usage-derived Chinese density should reduce byte overestimation")
+        config._cfg["llm_launch_sha256"] = "launch-b"
+        self.assertFalse(llm.fits(prompt, ""), "calibration must not cross launch identities")
+        config._cfg["llm_launch_sha256"] = "launch-a"
+        config._cfg["llm_prompt_compaction"] = True
+        compact = "中" * 130
+        config._cfg["llm_token_budget_mode"] = "safe-bytes"
+        self.assertTrue(llm.fits(compact, ""), "compaction removes only the duplicated generic JSON suffix")
+        config._cfg["llm_context_safety_tokens"] = 4096
+        self.assertFalse(llm.fits("短", ""), "input safety reserve remains separate from output-token reserve")
+
+    def test_glossary_sampling_selects_complete_sentences_across_the_transcript(self):
+        rows = [{"id": i, "text": f"第{i:02d}句" + "医学相关内容。" * 10} for i in range(20)]
+        selected, size = correction.glossary_sample(rows, 600)
+        self.assertEqual([row["id"] for row in selected], [0, 19])
+        self.assertEqual(size, sum(len(row["text"].encode("utf-8")) for row in selected))
+        self.assertTrue(all("医学相关内容。" * 10 in row["text"] for row in selected))
+
+    def test_conservative_rejection_preserves_sentence_and_writes_review_record(self):
+        config._cfg["correction_mode"] = "optimized"
+        work = self.path / "review"
+        work.mkdir()
+        original = {"id": 7, "start": 12.0, "end": 13.5, "text": "这是医学术语的原始识别。"}
+        (work / "body.jsonl").write_text(json.dumps(original, ensure_ascii=False), encoding="utf-8")
+        with patch.object(correction, "ensure_glossary", return_value={"topic": "医学", "terms": []}), \
+                patch.object(correction, "fix_batch", return_value=["完全不同且更长的改写正文和额外内容。"]):
+            correction.main(work)
+        fixed = json.loads((work / "body_fixed.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual((fixed["id"], fixed["start"], fixed["end"], fixed["text"]),
+                         (7, 12.0, 13.5, original["text"]))
+        review = json.loads((work / "correction_review.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual((review["id"], review["raw"], review["reason"]),
+                         (7, original["text"], "conservative edit check"))
+
     def test_optimized_correction_and_standard_fallback(self):
         config._cfg["correction_mode"] = "optimized"
         config._cfg["correction_output"] = "full"
@@ -183,6 +230,22 @@ class MaintenanceTests(unittest.TestCase):
         with patch.object(chapters, "chat", side_effect=fake_chat):
             self.assertEqual(chapters.describe("原始长内容" * 100), ("主题标题", "最终导读"))
         self.assertEqual(calls, ["chapter_description", "chapter_fragment_summary", "chapter_description"])
+
+    def test_optional_chapter_summary_join_avoids_extra_merge_request(self):
+        config._cfg["llm_chapter_join_summaries"] = True
+        calls = []
+        def fake_chat(prompt, system, validate, operation):
+            calls.append(operation)
+            if (operation == "chapter_description" and "原始长内容" in prompt
+                    or operation == "chapter_fragment_summary" and len(prompt) > 500):
+                raise chapters.ContextLimitError("long chapter")
+            if operation == "chapter_fragment_summary":
+                return "对应片段的事实摘要"
+            return "主题标题", "最终导读"
+        with patch.object(chapters, "chat", side_effect=fake_chat):
+            self.assertEqual(chapters.describe("原始长内容" * 100), ("主题标题", "最终导读"))
+        self.assertEqual(calls, ["chapter_description", "chapter_fragment_summary",
+                                 "chapter_fragment_summary", "chapter_fragment_summary", "chapter_description"])
 
     def run_correction(self, name, mode, size):
         work = self.path / name

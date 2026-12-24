@@ -7,14 +7,15 @@ import threading
 from pathlib import Path
 
 ROLES = ("asr", "llm", "embedding")
-STAGE_ROLES = {"asr": "asr", "correction": "llm", "plan": "embedding",
+STAGE_ROLES = {"asr": "asr", "glossary": "llm", "correction": "llm", "plan": "embedding",
                "describe": "llm", "titles": "llm"}
 IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}\Z")
 APP_PARAMETERS = {
     "asr": {"asr_language", "asr_min_segment", "asr_max_segment", "asr_min_silence",
             "asr_noise_db", "asr_alignment_retries", "asr_split_depth", "asr_split_min_seconds",
             "asr_allow_chunk_fallback"},
-    "llm": {"llm_max_tokens", "llm_context_limit", "llm_temperature", "llm_response_format"},
+    "llm": {"llm_max_tokens", "llm_context_limit", "llm_token_budget_mode", "llm_context_safety_tokens",
+            "llm_prompt_compaction", "llm_chapter_join_summaries", "llm_temperature", "llm_response_format"},
     "embedding": {"embedding_batch_size", "embedding_batch_supported"},
 }
 APP_TYPES = {
@@ -22,6 +23,8 @@ APP_TYPES = {
     "asr_min_silence": float, "asr_noise_db": float, "asr_alignment_retries": int,
     "asr_split_depth": int, "asr_split_min_seconds": float, "asr_allow_chunk_fallback": bool,
     "llm_max_tokens": int, "llm_context_limit": int, "llm_temperature": float,
+    "llm_token_budget_mode": str, "llm_context_safety_tokens": int, "llm_prompt_compaction": bool,
+    "llm_chapter_join_summaries": bool,
     "llm_response_format": str, "embedding_batch_size": int, "embedding_batch_supported": bool,
 }
 APP_BOUNDS = {"asr_min_segment": (0.01, 3600), "asr_max_segment": (0.01, 3600),
@@ -153,6 +156,10 @@ class ModelRegistry:
             raise ValueError(f"Invalid application parameter {key}")
         if key == "llm_response_format" and value not in ("none", "json_object"):
             raise ValueError("Invalid LLM response format")
+        if key == "llm_token_budget_mode" and value not in ("safe-bytes", "usage-calibrated"):
+            raise ValueError("Invalid LLM token budget mode")
+        if key == "llm_context_safety_tokens" and not 0 <= value <= 4096:
+            raise ValueError("Invalid LLM context safety reserve")
 
     def verify_weights(self, key):
         entry = self.entries[key]
@@ -193,7 +200,7 @@ class ModelRegistry:
             raise ValueError("Invalid model choice")
         choice = choice or {}
         if set(choice) - {"id", "parameters", "role", "model_id", "revision", "launch_sha256",
-                          "weights_sha256", "weight_verification", "application_parameters"}:
+                          "launch_parameters", "weights_sha256", "weight_verification", "application_parameters"}:
             raise ValueError("Unknown model choice fields")
         key = choice.get("id", role)
         if not isinstance(key, str) or key not in self.entries or self.entries[key]["role"] != role:
@@ -232,10 +239,14 @@ class ModelRegistry:
             launch["weights_sha256"] = [sha for _, sha in pins]
         public = {"id": key, "role": role, "model_id": model["model_id"], "revision": model["revision"],
                   "launch_sha256": digest(launch), "parameters": params,
+                  "launch_parameters": {name: {"flag": spec["flag"], "value": params[name],
+                                                "passed": not spec.get("switch") or params[name] is True}
+                                        for name, spec in specs.items() if "flag" in spec},
                   "application_parameters": app,
                   "weights_sha256": [sha for _, sha in pins],
                   "weight_verification": "verified" if verify and pins else "pinned" if pins else "not_configured"}
-        for field in ("role", "model_id", "revision", "launch_sha256", "weights_sha256", "application_parameters"):
+        for field in ("role", "model_id", "revision", "launch_sha256", "launch_parameters",
+                      "weights_sha256", "application_parameters"):
             if field in choice and choice[field] != public[field]:
                 raise ValueError(f"{key}: saved {field} no longer matches the host registry")
         return dict(model, argv=argv, launch_sha256=public["launch_sha256"], public=public, app=app)

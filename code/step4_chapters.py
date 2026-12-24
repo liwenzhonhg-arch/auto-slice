@@ -49,13 +49,23 @@ def summarize_fragment(text, depth=0, split_allowed=True):
     try:
         return chat(prompt, SYS_FRAGMENT, validate=validate, operation="chapter_fragment_summary")
     except ContextLimitError:
+        record("chapter_context_overflow", operation="fragment_summary", depth=depth,
+               source_chars=len(text))
         if not split_allowed or depth >= 12 or len(text) < 2:
             raise
         mid = len(text) // 2
         boundaries = [i + 1 for i, ch in enumerate(text) if ch in "。！？!?；;" and len(text)//4 <= i < 3*len(text)//4]
         cut = min(boundaries, key=lambda i: abs(i-mid)) if boundaries else mid
+        record("chapter_fragment_split", depth=depth, source_chars=len(text), split_at=cut)
         left = summarize_fragment(text[:cut], depth + 1)
         right = summarize_fragment(text[cut:], depth + 1)
+        if config._cfg["llm_chapter_join_summaries"]:
+            joined = left + "\n" + right
+            record("chapter_fragment_summaries_joined", depth=depth,
+                   left_chars=len(left), right_chars=len(right), joined_chars=len(joined))
+            return joined
+        record("chapter_fragment_summaries_merge_requested", depth=depth,
+               left_chars=len(left), right_chars=len(right))
         return summarize_fragment(left + "\n" + right, depth + 1, split_allowed=False)
 
 
@@ -79,6 +89,8 @@ def describe(text, depth=0):
             return title.strip(), summary.strip()
         return chat(prompt, SYS, validate=validate, operation="chapter_description")
     except ContextLimitError:
+        record("chapter_context_overflow", operation="chapter_description", depth=depth,
+               source_chars=len(text))
         if depth >= 12 or len(text) < 2:
             raise
         # Compress each source fragment without generating throwaway titles;

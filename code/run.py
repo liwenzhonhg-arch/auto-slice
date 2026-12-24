@@ -138,6 +138,13 @@ def identity(video, target, chapter_mode=None, output_options=None, video_sha256
         result.update(model.get("application_parameters", {}))
         return result
 
+    def stage_model_identity(phase):
+        model = overrides.get(phase)
+        if model:
+            return {key: model.get(key) for key in
+                    ("id", "role", "model_id", "revision", "launch_sha256", "parameters", "application_parameters")}
+        return None
+
     def sources(*names):
         return {name: source_digest(HERE / name) for name in names}
     stages = {}
@@ -148,12 +155,15 @@ def identity(video, target, chapter_mode=None, output_options=None, video_sha256
                    "words": symbols("subtitles.py", ["normalized", "sentence_words"])}
     stages["2"] = {"upstream": digest_data(stages["1"]), "sources": sources("step2_filter.py", "state.py")}
     stages["3"] = {"upstream": digest_data(stages["2"]),
-                   "sources": sources("step3_correct.py", "term_fixes.json", "llm.py", "flashrt_client.py"),
+                   "sources": sources("step3_correct.py", "glossary_cache.py", "term_fixes.json", "llm.py", "flashrt_client.py"),
                    "settings": scoped(stage_settings("correction"), "llm"), "domain": config._cfg["correction_domain"],
                    "terms": config.correction_terms(), "batch_size": config._cfg["correction_batch_size"],
                    "batch_strategy": config._cfg["correction_batch_strategy"],
                    "mode": config._cfg["correction_mode"], "output": config._cfg["correction_output"],
                    "retries": [config._cfg["json_retries"], config._cfg["validation_retries"]]}
+    glossary_identity = stage_model_identity("glossary")
+    if glossary_identity is not None:
+        stages["3"]["glossary_model"] = glossary_identity
     contract = embedding_contract()
     stages["4"] = {"upstream": digest_data(stages["3"]), "sources": sources("step4_chapters.py", "segmenter.py", "strict_chapters.py"),
                    "embedding_contract": contract, "settings": scoped(stage_settings("plan"), "embedding"),

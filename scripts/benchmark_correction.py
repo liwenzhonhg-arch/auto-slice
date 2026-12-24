@@ -16,8 +16,10 @@ def main():
     p.add_argument("glossary", type=Path, help="Identical verified glossary.json for every run")
     p.add_argument("output", type=Path, help="New, empty benchmark directory")
     p.add_argument("--sizes", type=int, nargs="+", default=[5, 10, 20, 40])
-    p.add_argument("--modes", nargs="+", choices=["standard", "fast"], default=["standard"])
+    p.add_argument("--modes", nargs="+", choices=["standard", "fast", "optimized", "off"], default=["standard"])
     args = p.parse_args()
+    if any(mode != "off" for mode in args.modes) and not (args.glossary.parent / "glossary_identity.json").is_file():
+        p.error("非 off 模式需要 V4.4.1 生成且可校验的 glossary_identity.json，避免每组重新提取术语")
     args.output.mkdir(parents=True, exist_ok=False)
     results = []
     for mode in args.modes:
@@ -27,11 +29,14 @@ def main():
                 folder.mkdir()
                 shutil.copyfile(args.body, folder / "body.jsonl")
                 shutil.copyfile(args.glossary, folder / "glossary.json")
+                identity = args.glossary.parent / "glossary_identity.json"
+                if identity.is_file():
+                    shutil.copyfile(identity, folder / "glossary_identity.json")
                 env = dict(os.environ, FLASHRT_CORRECTION_MODE=mode, FLASHRT_CORRECTION_OUTPUT=output,
                            FLASHRT_CORRECTION_BATCH_SIZE=str(size), FLASHRT_METRICS_PATH=str(folder / "metrics.jsonl"),
                            FLASHRT_STAGE="3", PYTHONIOENCODING="utf-8")
                 t = time.monotonic()
-                proc = subprocess.run([sys.executable, str(ROOT / "code" / "step3_correct.py"), str(folder)], env=env)
+                proc = subprocess.run([sys.executable, str(ROOT / "code" / "step3_correct.py"), str(folder), "correction"], env=env)
                 elapsed = time.monotonic() - t
                 path = folder / "metrics.jsonl"
                 events = [json.loads(x) for x in path.read_text(encoding="utf-8").splitlines()] if path.exists() else []

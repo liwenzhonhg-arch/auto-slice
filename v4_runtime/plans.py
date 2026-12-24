@@ -6,7 +6,7 @@ from pathlib import Path
 
 from .model_registry import IDENTIFIER, STAGE_ROLES, canonical
 
-PHASES = ("prepare", "asr", "correction", "plan", "describe", "titles", "export")
+PHASES = ("prepare", "asr", "glossary", "correction", "plan", "describe", "titles", "export")
 PHASE_ROLE = STAGE_ROLES
 
 
@@ -84,7 +84,7 @@ def model_for_phase(snapshot, phase):
 def verify_task_weights(snapshot, options, correction_mode):
     phases = ["asr", "plan"]
     if correction_mode != "off":
-        phases.append("correction")
+        phases.extend(("glossary", "correction"))
     if not options.get("no_descriptions") and (not options["timestamps_only"] or options["descriptions"]):
         phases.append("describe")
     if not options["timestamps_only"] and not options.get("no_titles"):
@@ -143,6 +143,8 @@ def preview_plan(tasks, mode, phase_decision):
 def preview_template(snapshot, mode, options, correction_mode):
     verify_task_weights(snapshot, options, correction_mode)
     def decision(task, phase):
+        if phase == "glossary" and correction_mode == "off":
+            return "local"
         if phase == "correction" and correction_mode == "off":
             return "local"
         if phase == "describe" and (options.get("no_descriptions") or

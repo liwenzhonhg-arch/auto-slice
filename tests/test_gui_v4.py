@@ -55,7 +55,7 @@ class GuiIntegration(gui.GuiFixture):
         finished = self.wait_job(job["id"])
         self.assertEqual(finished["status"], "done", finished)
         detail = self.call("/v1/gui/jobs/" + job["id"] + "/detail")[1]
-        self.assertEqual(detail["tasks"][0]["phase_progress"]["completed"], 7)
+        self.assertEqual(detail["tasks"][0]["phase_progress"]["completed"], 8)
         result = self.call("/v1/gui/jobs/" + job["id"] + "/results")[1]["tasks"][0]
         chapter = result["chapters"][0]
         self.assertTrue(chapter["video"])

@@ -1,6 +1,8 @@
 """Keep the business chat interface while using FlashRT chat completions."""
 import json
+import math
 import re
+import threading
 import time
 
 import config
@@ -11,12 +13,68 @@ class ContextLimitError(ValueError):
     pass
 
 JSON_INSTRUCTION = "\n仅输出一个有效 JSON 对象，不要输出思考过程或 Markdown。"
+_CALIBRATION_LOCK = threading.Lock()
+_CALIBRATION = {}
 
-def fits(prompt, system="", json_mode=True, num_ctx=None, append_json_instruction=True):
+
+def _model_key():
+    return (config._cfg.get("llm_model", ""), config._cfg.get("llm_bundle", ""),
+            config._cfg.get("llm_launch_sha256", ""))
+
+
+def reset_usage_calibration():
+    with _CALIBRATION_LOCK:
+        _CALIBRATION.clear()
+
+
+def usage_calibration():
+    with _CALIBRATION_LOCK:
+        row = _CALIBRATION.get(_model_key(), {})
+        return {"samples": len(row.get("ratios", [])),
+                "bytes_per_token": (1 / max(row["ratios"]) if row.get("ratios") else None)}
+
+
+def observe_usage(input_bytes, input_tokens, operation=None):
+    if (type(input_bytes) is not int or input_bytes < 512 or
+            type(input_tokens) is not int or input_tokens < 0):
+        return
+    ratio = min(1.0, input_tokens / input_bytes)
+    key = _model_key()
+    with _CALIBRATION_LOCK:
+        row = _CALIBRATION.setdefault(key, {"ratios": []})
+        row["ratios"].append(ratio)
+        row["ratios"] = row["ratios"][-16:]
+        samples = len(row["ratios"])
+    record("llm_token_budget_calibrated", operation=operation, input_bytes=input_bytes,
+           input_tokens=input_tokens, bytes_per_token=round(1 / max(ratio, 1e-9), 3), samples=samples)
+
+
+def _text_bytes(prompt, system, json_mode, append_json_instruction):
     extra = (JSON_INSTRUCTION if json_mode and append_json_instruction
              and config._cfg["llm_response_format"] == "none" else "")
+    return len(system.encode("utf-8")) + len((prompt + extra).encode("utf-8"))
+
+
+def _input_budget(prompt, system, json_mode, append_json_instruction):
+    size = _text_bytes(prompt, system, json_mode, append_json_instruction)
+    if config._cfg["llm_token_budget_mode"] != "usage-calibrated":
+        return size + config._cfg["llm_context_safety_tokens"]
+    with _CALIBRATION_LOCK:
+        row = _CALIBRATION.get(_model_key(), {})
+        ratios = row.get("ratios", [])
+        ratio = max(ratios) if ratios else None
+    if ratio is None:
+        return size + 128
+    # The calibration is based on this model's returned prompt_tokens. Keep a
+    # 25% density margin plus a fixed chat-template reserve; never truncate text.
+    estimated = math.ceil(size * min(1.0, max(0.30, ratio * 1.25 + 0.02)))
+    return estimated + config._cfg["llm_context_safety_tokens"]
+
+def fits(prompt, system="", json_mode=True, num_ctx=None, append_json_instruction=True):
+    if config._cfg["llm_prompt_compaction"]:
+        append_json_instruction = False
     limit = min(num_ctx or config._cfg["llm_context_limit"], config._cfg["llm_context_limit"])
-    return (len(system.encode("utf-8")) + len((prompt + extra).encode("utf-8")) + 128
+    return (_input_budget(prompt, system, json_mode, append_json_instruction)
             + config._cfg["llm_max_tokens"] <= limit)
 
 def fit_text(text, make_prompt, system="", append_json_instruction=True):
@@ -49,6 +107,8 @@ def parse_json(content):
 
 def chat(prompt, system="", json_mode=True, num_ctx=None, timeout=None, validate=None, operation="chat",
          append_json_instruction=True):
+    if config._cfg["llm_prompt_compaction"]:
+        append_json_instruction = False
     messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
     if json_mode and append_json_instruction and config._cfg["llm_response_format"] == "none":
         messages[-1]["content"] += JSON_INSTRUCTION
@@ -64,10 +124,14 @@ def chat(prompt, system="", json_mode=True, num_ctx=None, timeout=None, validate
         try:
             started = time.monotonic()
             call_status = "failed"
+            client.last_usage = None
+            client.last_prompt_bytes = 0
             try:
                 content = client.chat(messages, json_mode, operation=operation)
                 call_status = "ok"
             finally:
+                usage = client.last_usage or {}
+                observe_usage(client.last_prompt_bytes, usage.get("input_tokens"), operation)
                 record("llm_call", operation=operation, status=call_status, elapsed_seconds=time.monotonic()-started)
             if not json_mode:
                 return content

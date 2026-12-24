@@ -201,7 +201,7 @@ class CliIntegration(unittest.TestCase):
     def test_dynamic_models_presets_and_title_only(self):
         self.configure_registry()
         client = self.client
-        answers = ["", "2", "n", "999", "2", "128", "", "", ""]
+        answers = ["", "1", "2", "n", "999", "2", "128", "", "", ""]
         with mock.patch("builtins.input", side_effect=answers):
             snapshot = ui.custom_models(client)
         self.assertEqual(snapshot["stages"]["correction"]["id"], "editor")
@@ -214,7 +214,8 @@ class CliIntegration(unittest.TestCase):
                    "descriptions": False, "no_descriptions": True, "no_subtitles": False}
         spec = self.spec([path], options, snapshot)
         plan = tasks.preview(spec, self.manager)
-        self.assertEqual([r["phase"] for r in plan["model_load_order"]], ["asr", "correction", "plan", "titles"])
+        self.assertEqual([r["phase"] for r in plan["model_load_order"]],
+                         ["asr", "glossary", "correction", "plan", "titles"])
         record = self.wait_run(tasks.launch(spec, self.manager, plan, spec.outputs()))
         self.assertEqual(record["status"], "completed", record)
         out = Path(record["outputs"][0])

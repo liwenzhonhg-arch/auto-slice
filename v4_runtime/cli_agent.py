@@ -22,7 +22,7 @@ MEDIA_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".mpeg", ".
                     ".ts", ".m2ts", ".mts", ".wmv", ".flv", ".mxf", ".3gp", ".vob",
                     ".mp3", ".wav", ".flac", ".m4a", ".mka", ".aac", ".ogg", ".opus",
                     ".wma", ".aif", ".aiff", ".ac3", ".caf", ".amr"}
-STAGE_LABELS = {"asr": "ASR", "correction": "文本纠错", "plan": "Embedding",
+STAGE_LABELS = {"asr": "ASR", "glossary": "术语提取", "correction": "文本纠错", "plan": "Embedding",
                 "describe": "内容导读", "titles": "标题生成"}
 STATUS = {"queued": "排队中", "pending": "等待", "running": "运行中", "completed": "已完成",
           "failed": "失败", "cancelled": "已取消", "interrupted": "已中断"}

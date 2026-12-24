@@ -17,6 +17,7 @@ from v4_runtime.model_registry import ModelRegistry
 from v4_runtime.plans import PresetStore, verify_task_weights
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "code"))
 ROLES = ("asr", "llm", "embedding")
 
 
@@ -46,12 +47,18 @@ class RegistryTests(unittest.TestCase):
             editor = snapshot["stages"]["correction"]
             self.assertEqual(editor["weight_verification"], "verified")
             self.assertEqual(editor["application_parameters"], {"llm_max_tokens": 256})
+            self.assertEqual(editor["launch_parameters"]["seq"],
+                             {"flag": "--max-seq", "value": 2048, "passed": True})
             self.assertEqual(registry.resolve("llm", editor)["argv"][-2:], ["--max-seq", "2048"])
             thinking = registry.snapshot({"stages": {"describe": {
                 "id": "editor", "parameters": {"thinking": True}}}})["stages"]["describe"]
             thinking_argv = registry.resolve("llm", thinking)["argv"]
             self.assertEqual(thinking_argv[-1], "--enable-thinking")
             self.assertNotIn("true", thinking_argv)
+            self.assertEqual(thinking["launch_parameters"]["thinking"]["passed"], True)
+            thinking_off = registry.snapshot({"stages": {"correction": {"id": "editor"}}})["stages"]["correction"]
+            self.assertEqual(thinking_off["launch_parameters"]["thinking"],
+                             {"flag": "--enable-thinking", "value": False, "passed": False})
             alternate = registry.snapshot({"stages": {"correction": {
                 "id": "editor", "parameters": {"seq": 2048, "tokens": 512}}}})
             self.assertEqual(editor["launch_sha256"], alternate["stages"]["correction"]["launch_sha256"])
@@ -140,20 +147,30 @@ class ModelIntegration(unittest.TestCase):
         self.configure_registry()
         media = self.media(video=True)
         cfg = self.root / "selection.json"
-        cfg.write_text(json.dumps({"stages": {"correction": {"id": "editor", "parameters": {"quality": 1}},
+        cfg.write_text(json.dumps({"stages": {"glossary": {"id": "editor", "parameters": {"quality": 3}},
+            "correction": {"id": "editor", "parameters": {"quality": 1}},
             "describe": {"id": "editor", "parameters": {"quality": 2}},
             "titles": {"id": "editor", "parameters": {"quality": 2}}}}))
         out = self.root / "single" / "out"
         args = ["single", media, out, "--model-config", cfg]
         plan = json.loads(self.run_scheduler([*args, "--plan"]).stdout)
         self.assertFalse(self.rows())
-        self.assertEqual([x["role"] for x in plan["model_load_order"]], ["asr", "llm", "embedding", "llm"])
-        self.assertEqual([x["parameters"].get("quality") for x in plan["model_load_order"] if x["role"] == "llm"], [1, 2])
+        self.assertEqual([x["role"] for x in plan["model_load_order"]], ["asr", "llm", "llm", "embedding", "llm"])
+        self.assertEqual([x["parameters"].get("quality") for x in plan["model_load_order"] if x["role"] == "llm"], [3, 1, 2])
         self.run_scheduler(args)
         starts = [r for r in self.rows() if r["kind"] == "start"]
         self.assertEqual([(r["role"], r["quality"]) for r in starts],
-                         [("asr", 1), ("llm", 1), ("embedding", 1), ("llm", 2)])
+                         [("asr", 1), ("llm", 3), ("llm", 1), ("embedding", 1), ("llm", 2)])
         self.assertTrue(list(out.glob("*/*.mp4")))
+        task = json.loads(next((out.parent / ".auto-slice-v4" / "tasks").glob("*.json")).read_text())
+        from glossary_cache import identity as glossary_identity
+        glossary_work = out / "_中间文件"
+        expected_glossary_identity = glossary_identity(glossary_work, task["model_snapshot"]["stages"]["glossary"])
+        stored_glossary_identity = json.loads((glossary_work / "glossary_identity.json").read_text())
+        self.assertEqual(stored_glossary_identity, expected_glossary_identity,
+                         {key: (stored_glossary_identity.get(key), expected_glossary_identity.get(key))
+                          for key in set(stored_glossary_identity) | set(expected_glossary_identity)
+                          if stored_glossary_identity.get(key) != expected_glossary_identity.get(key)})
         cached = json.loads(self.run_scheduler([*args, "--plan"]).stdout)
         self.assertEqual(cached["model_load_order"], [])
         self.run_scheduler(args)
@@ -261,7 +278,8 @@ class ModelIntegration(unittest.TestCase):
                 self.assertEqual(preset["snapshot"]["stages"]["correction"]["id"], "editor")
                 template = request("/v1/plans/preview", {"mode": "single", "timestamps_only": True,
                                                         "model_preset": "edit"})
-                self.assertEqual([m["role"] for m in template["model_load_order"]], ["asr", "llm", "embedding"])
+                self.assertEqual([m["role"] for m in template["model_load_order"]],
+                                 ["asr", "llm", "llm", "embedding"])
                 self.assertFalse(self.rows())
                 body = {"mode": "batch", "items": [{"video_path": str(media)}], "model_preset": "edit"}
                 plan = request("/v1/plans/preview", body)
