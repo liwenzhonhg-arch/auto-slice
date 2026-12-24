@@ -22,6 +22,8 @@ Linux 启动、容器网络、鉴权及桌面入口见 [Linux 工作台指南](d
 
 容器 root 可直接启动脚本。脚本会创建或复用普通用户并降权。Demo 在容器内使用模拟模型，Production 连接宿主机已启动的 Model Manager。
 
+V4.4 增加全局命令安装和宿主机 Model Manager 用户服务，见 [V4.4 部署与日常启动](docs/V4.4_DEPLOYMENT.md)。
+
 ~~~bash
 cd /workspace/apps/auto-slice-v4.2
 export AUTOSLICE_PYTHON=/workspace/venvs/auto-slice-v4.2/bin/python

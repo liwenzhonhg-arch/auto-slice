@@ -1,0 +1,43 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SELF="$(readlink -f -- "$0")"
+ROOT="$(cd -- "$(dirname -- "$SELF")/.." && pwd)"
+
+if [[ $# -eq 0 ]]; then
+  set -- start
+fi
+action="${1:-start}"
+case "$action" in
+  install)
+    shift || true
+    exec bash "$ROOT/bin/install_cli.sh" "$@"
+    ;;
+  manager)
+    shift || true
+    exec bash "$ROOT/bin/manager_service.sh" "$@"
+    ;;
+  host)
+    shift || true
+    exec bash "$ROOT/bin/autoslice_host.sh" "$@"
+    ;;
+  help|-h|--help)
+    cat <<'EOF'
+用法：autoslice [start|setup|doctor|diagnose-asr|install|manager|host] [参数...]
+
+  autoslice                 启动中文交互式 Agent
+  autoslice setup           首次配置容器内 CLI
+  autoslice doctor          检查 CLI、Model Manager 和模型配置
+  autoslice diagnose-asr    诊断 ASR 接口
+  autoslice install         安装当前容器的全局命令入口
+  autoslice manager ...     管理宿主机 Model Manager 用户服务
+  autoslice host ...        从宿主机启动已存在的服务和容器并进入 CLI
+EOF
+    ;;
+  start|setup|doctor|diagnose-asr)
+    exec bash "$ROOT/bin/cli_entry.sh" "$@"
+    ;;
+  *)
+    exec bash "$ROOT/bin/cli_entry.sh" start "$@"
+    ;;
+esac
