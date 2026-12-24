@@ -1,5 +1,14 @@
 # 变更记录
 
+## V4.4.1 LLM 推理性能优化
+
+- 增加 Manager SSE 分块转发，记录首个非空内容、usage、结束标记和断连；保留非流式 API、lease、请求隔离和模型回收。
+- Benchmark 支持 FlashCLI 直连/Model Manager 的 stream 与 non-stream、Manager 热/冷启动、usage/server timing、注册启动参数身份和资源采样；未知服务端指标标记 unavailable。
+- 增加可选 usage 校准 Token 预算、JSON 提示精简和长章节摘要直连拼接；默认保持原安全字节估算与章节摘要策略。
+- optimized 纠错按批检索术语，容量类失败直接缩批，自适应批量逐步恢复；保守拒绝记录复核项并保留原句。
+- 将术语提取作为独立阶段，可为 glossary、correction、describe 和 titles 分别选择已注册模型，并验证术语缓存身份。
+- 增加 A–G 分组、短样本质量检查、K3 部署命令和指标报告模板；真实 K3 性能仍待现场验证。
+
 ## V4.3.1
 
 - 分类校验词级和句级时间戳，保留完整转录，提供严格、兼容和显式估算模式。

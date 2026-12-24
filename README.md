@@ -30,6 +30,8 @@ LLM 固定 Prompt 的 HTTP、streaming、冷启动和热模型测量方法见 [V
 
 源码审计与当前性能证据边界见 [V4.4 源码审计](docs/V4.4_SOURCE_AUDIT.md)，测试范围和结果见 [V4.4 测试报告](docs/V4.4_TEST_REPORT.md)。
 
+V4.4.1 独立开发分支新增 SSE 代理、LLM 参数证据和可选 Token/Prompt/批量优化。源码路径见 [V4.4.1 源码审计](docs/V4.4.1_LLM_SOURCE_AUDIT.md)，选项与回退见 [V4.4.1 优化说明](docs/V4.4.1_LLM_OPTIMIZATION.md)，隔离试验见 [V4.4.1 Benchmark 方案](docs/V4.4.1_BENCHMARK.md)，验证边界见 [V4.4.1 测试报告](docs/V4.4.1_TEST_REPORT.md)。
+
 ~~~bash
 cd /workspace/apps/auto-slice-v4.2
 export AUTOSLICE_PYTHON=/workspace/venvs/auto-slice-v4.2/bin/python
