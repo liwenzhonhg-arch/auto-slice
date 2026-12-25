@@ -4,9 +4,11 @@ import math
 import re
 import threading
 import time
+import uuid
 
 import config
-from flashrt_client import FlashRTClient, ResponseError, JSONResponseError, BusinessResponseError
+from flashrt_client import (FlashRTClient, ResponseError, JSONResponseError, BusinessResponseError,
+                            OutputLimitError)
 from metrics import record
 
 class ContextLimitError(ValueError):
@@ -70,6 +72,21 @@ def _input_budget(prompt, system, json_mode, append_json_instruction):
     estimated = math.ceil(size * min(1.0, max(0.30, ratio * 1.25 + 0.02)))
     return estimated + config._cfg["llm_context_safety_tokens"]
 
+
+def estimated_input_tokens(prompt, system="", json_mode=True, append_json_instruction=True):
+    """Return a usage-calibrated input-token estimate, or None without evidence."""
+    if config._cfg["llm_prompt_compaction"]:
+        append_json_instruction = False
+    if config._cfg["llm_token_budget_mode"] != "usage-calibrated":
+        return None
+    with _CALIBRATION_LOCK:
+        ratios = _CALIBRATION.get(_model_key(), {}).get("ratios", [])
+        ratio = max(ratios) if ratios else None
+    if ratio is None:
+        return None
+    size = _text_bytes(prompt, system, json_mode, append_json_instruction)
+    return math.ceil(size * min(1.0, max(0.30, ratio * 1.25 + 0.02)))
+
 def fits(prompt, system="", json_mode=True, num_ctx=None, append_json_instruction=True):
     if config._cfg["llm_prompt_compaction"]:
         append_json_instruction = False
@@ -106,7 +123,7 @@ def parse_json(content):
     return result
 
 def chat(prompt, system="", json_mode=True, num_ctx=None, timeout=None, validate=None, operation="chat",
-         append_json_instruction=True):
+         append_json_instruction=True, metrics_context=None):
     if config._cfg["llm_prompt_compaction"]:
         append_json_instruction = False
     messages = ([{"role": "system", "content": system}] if system else []) + [{"role": "user", "content": prompt}]
@@ -119,29 +136,42 @@ def chat(prompt, system="", json_mode=True, num_ctx=None, timeout=None, validate
     client = FlashRTClient()
     if timeout is not None:
         client = FlashRTClient(dict(config._cfg, request_timeout=timeout))
+    metrics_context = dict(metrics_context or {})
+    logical_call_id = metrics_context.pop("logical_call_id", uuid.uuid4().hex)
     json_failures = validation_failures = 0
+    model_attempt = 0
     while True:
+        model_attempt += 1
+        request_context = {**metrics_context, "logical_call_id": logical_call_id,
+                           "model_attempt": model_attempt}
         try:
             started = time.monotonic()
             call_status = "failed"
             client.last_usage = None
             client.last_prompt_bytes = 0
             try:
-                content = client.chat(messages, json_mode, operation=operation)
+                content = client.chat(messages, json_mode, operation=operation,
+                                      metrics_context=request_context)
                 call_status = "ok"
             finally:
                 usage = client.last_usage or {}
                 observe_usage(client.last_prompt_bytes, usage.get("input_tokens"), operation)
-                record("llm_call", operation=operation, status=call_status, elapsed_seconds=time.monotonic()-started)
+                record("llm_call", operation=operation, status=call_status,
+                       elapsed_seconds=time.monotonic()-started, **request_context)
             if not json_mode:
                 return content
             result = parse_json(content)
         except JSONResponseError as exc:
             json_failures += 1
-            record("json_error", operation=operation, attempt=json_failures, reason=str(exc), layer="chat")
+            record("json_error", operation=operation, attempt=json_failures, reason=str(exc), layer="chat",
+                   **request_context)
             if json_failures > config._cfg["json_retries"]:
                 raise
             continue
+        except OutputLimitError as exc:
+            record("llm_output_truncated", operation=operation, reason=str(exc),
+                   requested_max_tokens=config._cfg["llm_max_tokens"], **request_context)
+            raise ContextLimitError("Chat output reached the token limit") from exc
         except BusinessResponseError as exc:
             error = exc
         else:
@@ -152,6 +182,7 @@ def chat(prompt, system="", json_mode=True, num_ctx=None, timeout=None, validate
             except ResponseError as exc:
                 error = exc
         validation_failures += 1
-        record("validation_error", operation=operation, attempt=validation_failures, reason=str(error))
+        record("validation_error", operation=operation, attempt=validation_failures,
+               reason=str(error), **request_context)
         if validation_failures > config._cfg["validation_retries"]:
             raise error

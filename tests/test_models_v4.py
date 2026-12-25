@@ -35,6 +35,11 @@ class RegistryTests(unittest.TestCase):
                           "base_url": "http://127.0.0.1"} for r in ROLES}
             variant = {"role": "llm", "model_id": "editor", "revision": "v2",
                        "argv": ["/bin/echo", str(weight)], "weights": [pin(weight)],
+                       "adapter": {"thinking_mode": "disabled", "thinking_parameter": "thinking",
+                                   "json_output": "json_object",
+                                   "token_budget": "usage-calibrated", "prompt_template": "compact-v1",
+                                   "batch_size": 4, "batch_measure": "characters", "output_strategy": "delta",
+                                   "validation_policy": "strict", "failure_policy": "review-and-split"},
                        "parameters": {"seq": {"type": "int", "default": 4096, "min": 512, "max": 8192,
                                                "flag": "--max-seq"},
                                       "tokens": {"type": "int", "default": 256, "min": 1, "max": 2048,
@@ -46,7 +51,14 @@ class RegistryTests(unittest.TestCase):
             snapshot = registry.snapshot(raw)
             editor = snapshot["stages"]["correction"]
             self.assertEqual(editor["weight_verification"], "verified")
-            self.assertEqual(editor["application_parameters"], {"llm_max_tokens": 256})
+            self.assertEqual(editor["application_parameters"], {
+                "llm_max_tokens": 256, "llm_response_format": "json_object",
+                "llm_token_budget_mode": "usage-calibrated", "llm_prompt_template": "compact-v1",
+                "correction_batch_size": 4, "correction_batch_measure": "characters",
+                "correction_mode": "optimized", "correction_validation_policy": "strict",
+                "correction_failure_policy": "review-and-split"})
+            self.assertEqual(editor["adapter"]["thinking_mode"], "disabled")
+            self.assertFalse(editor["launch_parameters"]["thinking"]["passed"])
             self.assertEqual(editor["launch_parameters"]["seq"],
                              {"flag": "--max-seq", "value": 2048, "passed": True})
             self.assertEqual(registry.resolve("llm", editor)["argv"][-2:], ["--max-seq", "2048"])
@@ -55,6 +67,7 @@ class RegistryTests(unittest.TestCase):
             thinking_argv = registry.resolve("llm", thinking)["argv"]
             self.assertEqual(thinking_argv[-1], "--enable-thinking")
             self.assertNotIn("true", thinking_argv)
+            self.assertEqual(thinking["adapter"]["thinking_mode"], "enabled")
             self.assertEqual(thinking["launch_parameters"]["thinking"]["passed"], True)
             thinking_off = registry.snapshot({"stages": {"correction": {"id": "editor"}}})["stages"]["correction"]
             self.assertEqual(thinking_off["launch_parameters"]["thinking"],
@@ -79,6 +92,9 @@ class RegistryTests(unittest.TestCase):
                            parameters={"value": {"type": "int", "default": 1, "flag": flag}})
                 with self.assertRaises(ValueError):
                     ModelRegistry({"models": models, "model_registry": {"bad": bad}}, root, {})
+            bad_adapter = dict(variant, adapter={"batch_size": True})
+            with self.assertRaisesRegex(ValueError, "model adapter"):
+                ModelRegistry({"models": models, "model_registry": {"bad-adapter": bad_adapter}}, root, {})
             changed = json.loads(json.dumps(snapshot))
             changed["stages"]["correction"]["revision"] = "other"
             with self.assertRaisesRegex(ValueError, "revision"):

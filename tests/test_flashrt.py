@@ -20,8 +20,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT / "code"), str(ROOT / "tests")]
 import config
 import segmenter
-from flashrt_client import FlashRTClient, FlashRTError, RequestError, ResponseError, ServiceUnavailable
-from llm import chat, parse_json
+from flashrt_client import FlashRTClient, FlashRTError, OutputLimitError, RequestError, ResponseError, ServiceUnavailable
+import llm
+from llm import ContextLimitError, chat, parse_json
 from step1_asr import parse_transcript
 from mock_flashrt import MODELS, start
 
@@ -110,6 +111,17 @@ class FlashRTTests(unittest.TestCase):
             self.assertEqual(len(segmenter.embed(["a", "bb"], cache)), 2)
             with self.assertRaises(ValueError):
                 segmenter.embed([""], cache)
+
+    def test_truncated_chat_is_a_context_failure(self):
+        client = FlashRTClient(self.cfg)
+        response = {"choices": [{"finish_reason": "length", "message": {"content": "{\\\"ok\\\":"}}]}
+        with patch.object(client, "_post", return_value=response):
+            with self.assertRaises(OutputLimitError):
+                client.chat([{"role": "user", "content": "prompt"}], True)
+        with patch.dict(config._cfg, self.cfg, clear=True):
+            with patch.object(llm.FlashRTClient, "chat", side_effect=OutputLimitError("truncated")):
+                with self.assertRaises(ContextLimitError):
+                    llm.chat("prompt")
 
     def test_asr_timestamps_and_invalid_upload(self):
         parsed = parse_transcript({"text": "第一句。第二句。", "words": [

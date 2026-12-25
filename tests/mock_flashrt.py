@@ -151,6 +151,8 @@ class Handler(BaseHTTPRequestHandler):
                 matches = re.findall(r"^(\d+)\t(.*)$", prompt, re.M)
                 if mode == "bad_edits":
                     content = json.dumps({"edits": [{"sentence_id": 999, "original": "错字", "replacement": "正字"}]}, ensure_ascii=False)
+                elif mode == "malformed_edits":
+                    content = json.dumps({"edits": "invalid"}, ensure_ascii=False)
                 else:
                     edits = []
                     for sid, text in matches:

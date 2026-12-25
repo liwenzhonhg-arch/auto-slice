@@ -31,6 +31,10 @@ class JSONResponseError(ResponseError):
 class BusinessResponseError(ResponseError):
     pass
 
+class OutputLimitError(BusinessResponseError):
+    """The server completed the request but truncated content at max_tokens."""
+    pass
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         return None
@@ -137,9 +141,10 @@ class FlashRTClient:
         self.last_usage = None
         self.last_prompt_bytes = None
 
-    def _request(self, kind, path, data=None, content_type=None):
+    def _request(self, kind, path, data=None, content_type=None, metrics_context=None):
         base = self.cfg[kind + "_base_url"]
         key = self.cfg[kind + "_api_key"]
+        metrics_context = dict(metrics_context or {})
         headers = {"Accept": "application/json"}
         if content_type:
             headers["Content-Type"] = content_type
@@ -156,14 +161,15 @@ class FlashRTClient:
                 if len(raw) > 128 * 1024 * 1024:
                     raise ResponseError("Response exceeds size limit")
                 record("http", service=kind, endpoint=path, attempt=attempt + 1,
-                       elapsed_seconds=time.monotonic() - started, status="ok")
+                       elapsed_seconds=time.monotonic() - started, status="ok", **metrics_context)
                 try:
                     return _json_object(raw)
                 except JSONResponseError:
-                    record("json_error", service=kind, endpoint=path, layer="http")
+                    record("json_error", service=kind, endpoint=path, layer="http", **metrics_context)
                     raise
                 except BusinessResponseError:
-                    record("validation_error", service=kind, endpoint=path, reason="Expected a JSON object")
+                    record("validation_error", service=kind, endpoint=path,
+                           reason="Expected a JSON object", **metrics_context)
                     raise
             except urllib.error.HTTPError as exc:
                 code = exc.code
@@ -180,15 +186,15 @@ class FlashRTClient:
             except ResponseError:
                 raise
             record("http", service=kind, endpoint=path, attempt=attempt + 1,
-                   elapsed_seconds=time.monotonic() - started, status=type(error).__name__)
+                   elapsed_seconds=time.monotonic() - started, status=type(error).__name__, **metrics_context)
             if not retry or attempt == limit:
                 raise error
             time.sleep(min(2 ** attempt, 4))
         raise AssertionError("unreachable")
 
-    def _post(self, kind, path, body):
+    def _post(self, kind, path, body, metrics_context=None):
         return self._request(kind, path, json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8"),
-                             "application/json")
+                             "application/json", metrics_context)
 
     def models(self, kind):
         obj = self._request(kind, "/v1/models")
@@ -232,7 +238,7 @@ class FlashRTClient:
                 raise ResponseError("ASR response model does not match the configured ID")
         return obj
 
-    def chat(self, messages, json_mode, operation=None):
+    def chat(self, messages, json_mode, operation=None, metrics_context=None):
         body = {"model": self.cfg["llm_model"], "messages": messages, "stream": False,
                 "max_tokens": self.cfg["llm_max_tokens"]}
         self.last_prompt_bytes = sum(len(message.get("content", "").encode("utf-8"))
@@ -244,8 +250,8 @@ class FlashRTClient:
             body["response_format"] = {"type": "json_object"}
         record("llm_request", operation=operation, model_id=self.cfg["llm_model"], stream=False,
                max_tokens=self.cfg["llm_max_tokens"], response_format=response_format,
-               thinking_mode="not_requested")
-        obj = self._post("llm", "/v1/chat/completions", body)
+               thinking_mode="not_requested", **(metrics_context or {}))
+        obj = self._post("llm", "/v1/chat/completions", body, metrics_context)
         if obj.get("model") and obj["model"] != self.cfg["llm_model"]:
             raise BusinessResponseError("Chat response model does not match the configured ID")
         choices = obj.get("choices")
@@ -260,9 +266,9 @@ class FlashRTClient:
                            "output_tokens": usage.get("completion_tokens")}
         record("llm_usage", operation=operation, model_id=self.cfg["llm_model"], stream=False,
                requested_max_tokens=self.cfg["llm_max_tokens"], input_tokens=usage.get("prompt_tokens"), output_tokens=usage.get("completion_tokens"),
-               **performance(obj), finish_reason=choices[0].get("finish_reason"))
+               **performance(obj), finish_reason=choices[0].get("finish_reason"), **(metrics_context or {}))
         if choices[0].get("finish_reason") == "length":
-            raise BusinessResponseError("Chat output reached the token limit")
+            raise OutputLimitError("Chat output reached the token limit")
         return content
 
     def embeddings(self, texts, single=False):

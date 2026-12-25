@@ -4,6 +4,19 @@
       "role": "llm",
       "model_id": "REPLACE_WITH_EDITOR_HTTP_MODEL_ID",
       "revision": "REPLACE_WITH_EDITOR_REVISION",
+      "adapter": {
+        "thinking_mode": "unknown",
+        "json_output": "none",
+        "token_budget": "safe-bytes",
+        "prompt_template": "delta-v1",
+        "batch_size": 5,
+        "batch_measure": "sentences",
+        "batch_char_limit": 5000,
+        "batch_token_limit": 1800,
+        "output_strategy": "delta",
+        "validation_policy": "strict",
+        "failure_policy": "review-and-split"
+      },
       "weights": [
         {"path": "/absolute/path/to/editor.bundle", "sha256": "0000000000000000000000000000000000000000000000000000000000000000"}
       ],

@@ -5,6 +5,8 @@ import math
 import re
 import threading
 from pathlib import Path
+from .model_adapter import application_parameters as adapter_application_parameters
+from .model_adapter import validate_adapter
 
 ROLES = ("asr", "llm", "embedding")
 STAGE_ROLES = {"asr": "asr", "glossary": "llm", "correction": "llm", "plan": "embedding",
@@ -15,7 +17,10 @@ APP_PARAMETERS = {
             "asr_noise_db", "asr_alignment_retries", "asr_split_depth", "asr_split_min_seconds",
             "asr_allow_chunk_fallback"},
     "llm": {"llm_max_tokens", "llm_context_limit", "llm_token_budget_mode", "llm_context_safety_tokens",
-            "llm_prompt_compaction", "llm_chapter_join_summaries", "llm_temperature", "llm_response_format"},
+            "llm_prompt_compaction", "llm_prompt_template", "llm_chapter_join_summaries", "llm_temperature",
+            "llm_response_format", "correction_mode", "correction_output", "correction_batch_size",
+            "correction_batch_strategy", "correction_batch_measure", "correction_batch_char_limit",
+            "correction_batch_token_limit", "correction_validation_policy", "correction_failure_policy"},
     "embedding": {"embedding_batch_size", "embedding_batch_supported"},
 }
 APP_TYPES = {
@@ -24,15 +29,20 @@ APP_TYPES = {
     "asr_split_depth": int, "asr_split_min_seconds": float, "asr_allow_chunk_fallback": bool,
     "llm_max_tokens": int, "llm_context_limit": int, "llm_temperature": float,
     "llm_token_budget_mode": str, "llm_context_safety_tokens": int, "llm_prompt_compaction": bool,
-    "llm_chapter_join_summaries": bool,
+    "llm_prompt_template": str, "llm_chapter_join_summaries": bool,
     "llm_response_format": str, "embedding_batch_size": int, "embedding_batch_supported": bool,
+    "correction_mode": str, "correction_output": str, "correction_batch_size": int,
+    "correction_batch_strategy": str, "correction_batch_measure": str,
+    "correction_batch_char_limit": int, "correction_batch_token_limit": int,
+    "correction_validation_policy": str, "correction_failure_policy": str,
 }
 APP_BOUNDS = {"asr_min_segment": (0.01, 3600), "asr_max_segment": (0.01, 3600),
               "asr_min_silence": (0.001, 3600), "asr_noise_db": (-100, 0),
               "asr_alignment_retries": (0, 3), "asr_split_depth": (0, 3),
               "asr_split_min_seconds": (1, 300), "llm_max_tokens": (1, 1000000),
               "llm_context_limit": (2, 1000000), "llm_temperature": (0, 2),
-              "embedding_batch_size": (1, 65536)}
+              "embedding_batch_size": (1, 65536), "correction_batch_size": (1, 50),
+              "correction_batch_char_limit": (1, 1000000), "correction_batch_token_limit": (1, 1000000)}
 
 
 def canonical(value):
@@ -148,7 +158,14 @@ class ModelRegistry:
                     raise ValueError(f"{key}: wrong type for {app}")
                 self.validate_app(app, spec["default"])
                 app_keys.add(app)
-        self.entries[key] = {"role": role, "model": model, "pins": pins, "specs": specs}
+        adapter = validate_adapter(model.get("adapter"), role)
+        if "thinking_parameter" in adapter:
+            spec = specs.get(adapter["thinking_parameter"])
+            if (role != "llm" or not spec or spec.get("type") != "bool"
+                    or "flag" not in spec or spec.get("switch") is not True):
+                raise ValueError(f"{key}: thinking_parameter must name a declared boolean switch")
+        self.entries[key] = {"role": role, "model": model, "pins": pins,
+                             "specs": specs, "adapter": adapter}
 
     @staticmethod
     def validate_app(key, value):
@@ -158,8 +175,20 @@ class ModelRegistry:
             raise ValueError("Invalid LLM response format")
         if key == "llm_token_budget_mode" and value not in ("safe-bytes", "usage-calibrated"):
             raise ValueError("Invalid LLM token budget mode")
+        if key == "llm_prompt_template" and value not in ("standard-v1", "compact-v1", "delta-v1"):
+            raise ValueError("Invalid LLM prompt template")
         if key == "llm_context_safety_tokens" and not 0 <= value <= 4096:
             raise ValueError("Invalid LLM context safety reserve")
+        choices = {
+            "correction_mode": ("standard", "optimized", "fast", "hybrid", "off"),
+            "correction_output": ("full", "sparse"),
+            "correction_batch_strategy": ("fixed", "adaptive"),
+            "correction_batch_measure": ("sentences", "characters", "tokens"),
+            "correction_validation_policy": ("strict",),
+            "correction_failure_policy": ("review-and-split", "fail-fast"),
+        }
+        if key in choices and value not in choices[key]:
+            raise ValueError(f"Invalid application parameter {key}")
 
     def verify_weights(self, key):
         entry = self.entries[key]
@@ -200,19 +229,30 @@ class ModelRegistry:
             raise ValueError("Invalid model choice")
         choice = choice or {}
         if set(choice) - {"id", "parameters", "role", "model_id", "revision", "launch_sha256",
-                          "launch_parameters", "weights_sha256", "weight_verification", "application_parameters"}:
+                          "launch_parameters", "weights_sha256", "weight_verification", "application_parameters",
+                          "adapter"}:
             raise ValueError("Unknown model choice fields")
         key = choice.get("id", role)
         if not isinstance(key, str) or key not in self.entries or self.entries[key]["role"] != role:
             raise ValueError(f"Model is not registered for {role}")
         entry = self.entries[key]
-        model, specs, pins = entry["model"], entry["specs"], entry["pins"]
+        model, specs, pins, adapter = entry["model"], entry["specs"], entry["pins"], entry["adapter"]
         supplied = choice.get("parameters", {})
         if not isinstance(supplied, dict) or set(supplied) - set(specs):
             raise ValueError(f"Unsupported parameters for {key}")
         params = {name: validate_value(name, supplied.get(name, spec["default"]), spec)
                   for name, spec in specs.items()}
-        app = {spec["app"]: params[name] for name, spec in specs.items() if "app" in spec}
+        adapter = dict(adapter)
+        thinking_parameter = adapter.get("thinking_parameter")
+        if thinking_parameter and adapter.get("thinking_mode") != "unknown":
+            if thinking_parameter not in supplied:
+                params[thinking_parameter] = adapter["thinking_mode"] == "enabled"
+            else:
+                adapter["thinking_mode"] = "enabled" if params[thinking_parameter] else "disabled"
+        app = adapter_application_parameters(adapter)
+        for name, spec in specs.items():
+            if "app" in spec and (spec["app"] not in app or name in supplied):
+                app[spec["app"]] = params[name]
         for name, value in app.items():
             self.validate_app(name, value)
         if ("llm_max_tokens" in app and "llm_context_limit" in app
@@ -242,10 +282,11 @@ class ModelRegistry:
                   "launch_parameters": {name: {"flag": spec["flag"], "value": params[name],
                                                 "passed": not spec.get("switch") or params[name] is True}
                                         for name, spec in specs.items() if "flag" in spec},
+                  "adapter": adapter,
                   "application_parameters": app,
                   "weights_sha256": [sha for _, sha in pins],
                   "weight_verification": "verified" if verify and pins else "pinned" if pins else "not_configured"}
-        for field in ("role", "model_id", "revision", "launch_sha256", "launch_parameters",
+        for field in ("role", "model_id", "revision", "launch_sha256", "launch_parameters", "adapter",
                       "weights_sha256", "application_parameters"):
             if field in choice and choice[field] != public[field]:
                 raise ValueError(f"{key}: saved {field} no longer matches the host registry")
@@ -255,6 +296,7 @@ class ModelRegistry:
         return [{"id": key, "role": entry["role"], "model_id": entry["model"]["model_id"],
                  "revision": entry["model"]["revision"], "default": key == entry["role"],
                  "weights_pinned": bool(entry["pins"]), "parameters": entry["specs"],
+                 "adapter": entry["adapter"],
                  "resident_peak_bytes": entry["model"].get("resident_peak_bytes"),
                  "weights_status": ("not_configured" if not entry["pins"] else "available"
                                     if all(p.is_file() for p, _ in entry["pins"]) else "unavailable"),

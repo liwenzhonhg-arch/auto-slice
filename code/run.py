@@ -159,7 +159,12 @@ def identity(video, target, chapter_mode=None, output_options=None, video_sha256
                    "settings": scoped(stage_settings("correction"), "llm"), "domain": config._cfg["correction_domain"],
                    "terms": config.correction_terms(), "batch_size": config._cfg["correction_batch_size"],
                    "batch_strategy": config._cfg["correction_batch_strategy"],
+                    "batch_measure": config._cfg["correction_batch_measure"],
+                    "batch_char_limit": config._cfg["correction_batch_char_limit"],
+                    "batch_token_limit": config._cfg["correction_batch_token_limit"],
                    "mode": config._cfg["correction_mode"], "output": config._cfg["correction_output"],
+                    "validation_policy": config._cfg["correction_validation_policy"],
+                    "failure_policy": config._cfg["correction_failure_policy"],
                    "retries": [config._cfg["json_retries"], config._cfg["validation_retries"]]}
     glossary_identity = stage_model_identity("glossary")
     if glossary_identity is not None:

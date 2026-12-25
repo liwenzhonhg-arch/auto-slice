@@ -28,6 +28,11 @@ DEFAULTS = {
     "validation_retries": 1,
     "correction_batch_size": 5,
     "correction_batch_strategy": "fixed",
+    "correction_batch_measure": "sentences",
+    "correction_batch_char_limit": 5000,
+    "correction_batch_token_limit": 1800,
+    "correction_validation_policy": "strict",
+    "correction_failure_policy": "review-and-split",
     "correction_mode": "standard",
     "correction_output": "full",
     "correction_domain": "general",
@@ -38,6 +43,7 @@ DEFAULTS = {
     "llm_token_budget_mode": "safe-bytes",
     "llm_context_safety_tokens": 128,
     "llm_prompt_compaction": False,
+    "llm_prompt_template": "standard-v1",
     "llm_chapter_join_summaries": False,
     "llm_response_format": "none",
     "llm_temperature": None,
@@ -108,6 +114,8 @@ def load_config():
         raise ValueError("llm_response_format must be none or json_object")
     if cfg["llm_token_budget_mode"] not in ("safe-bytes", "usage-calibrated"):
         raise ValueError("llm_token_budget_mode must be safe-bytes or usage-calibrated")
+    if cfg["llm_prompt_template"] not in ("standard-v1", "compact-v1", "delta-v1"):
+        raise ValueError("llm_prompt_template must be standard-v1, compact-v1 or delta-v1")
     if type(cfg["llm_context_safety_tokens"]) is not int or not 0 <= cfg["llm_context_safety_tokens"] <= 4096:
         raise ValueError("llm_context_safety_tokens must be between 0 and 4096")
     if type(cfg["llm_prompt_compaction"]) is not bool:
@@ -120,6 +128,15 @@ def load_config():
         raise ValueError("correction_batch_size must be between 1 and 50")
     if cfg["correction_batch_strategy"] not in ("fixed", "adaptive"):
         raise ValueError("correction_batch_strategy must be fixed or adaptive")
+    if cfg["correction_batch_measure"] not in ("sentences", "characters", "tokens"):
+        raise ValueError("correction_batch_measure must be sentences, characters or tokens")
+    if cfg["correction_validation_policy"] != "strict":
+        raise ValueError("correction_validation_policy must remain strict")
+    if cfg["correction_failure_policy"] not in ("review-and-split", "fail-fast"):
+        raise ValueError("correction_failure_policy must be review-and-split or fail-fast")
+    for key in ("correction_batch_char_limit", "correction_batch_token_limit"):
+        if type(cfg[key]) is not int or not 1 <= cfg[key] <= 1000000:
+            raise ValueError(key + " must be between 1 and 1000000")
     if type(cfg["asr_alignment_retries"]) is not int or not 0 <= cfg["asr_alignment_retries"] <= 3:
         raise ValueError("asr_alignment_retries must be between 0 and 3")
     if type(cfg["asr_split_depth"]) is not int or not 0 <= cfg["asr_split_depth"] <= 3:
@@ -132,8 +149,8 @@ def load_config():
         raise ValueError("asr_timing_policy must be strict, compatible or estimate")
     if type(cfg["asr_save_raw"]) is not bool:
         raise ValueError("asr_save_raw must be boolean")
-    if cfg["correction_mode"] not in ("standard", "optimized", "fast", "off"):
-        raise ValueError("correction_mode must be standard, optimized, fast or off")
+    if cfg["correction_mode"] not in ("standard", "optimized", "fast", "hybrid", "off"):
+        raise ValueError("correction_mode must be standard, optimized, fast, hybrid or off")
     if cfg["correction_output"] not in ("full", "sparse"):
         raise ValueError("correction_output must be full or sparse")
     if cfg["correction_domain"] not in ("general", "technology", "medical"):

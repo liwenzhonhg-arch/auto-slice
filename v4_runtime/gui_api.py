@@ -491,8 +491,10 @@ def install_gui(service):
         cfg = service.config
         runtime = {"inference": cfg.inference_identity(), "terms": cfg.correction_terms(),
                    "correction": {k: cfg._cfg[k] for k in ("correction_mode", "correction_output",
-                       "correction_domain", "correction_batch_size", "correction_batch_strategy",
-                       "json_retries", "validation_retries")},
+                        "correction_domain", "correction_batch_size", "correction_batch_strategy",
+                        "correction_batch_measure", "correction_batch_char_limit", "correction_batch_token_limit",
+                        "correction_validation_policy", "correction_failure_policy",
+                        "json_retries", "validation_retries")},
                    "chapter_mode": cfg._cfg["chapter_mode"]}
         code_root = Path(__file__).resolve().parents[1] / "code"
         implementation = {p.name: hashlib.sha256(p.read_bytes()).hexdigest()

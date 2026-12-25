@@ -567,12 +567,12 @@ def slice_options(cfg):
         options["no_titles"] = True
     processing = {key: defaults[key] for key in
                   ("correction_mode", "correction_output", "correction_domain", "correction_batch_size",
-                   "correction_batch_strategy")}
+                   "correction_batch_strategy", "correction_batch_measure")}
     processing["asr_timing_policy"] = asr_policy(defaults["asr_timing_policy"])
     processing["asr_allow_chunk_fallback"] = False
     processing["asr_save_raw"] = yes("在本地保存原始 ASR 响应？内容可能包含隐私", False)
     if yes("调整文本纠错参数？", False):
-        modes = ("standard", "optimized", "fast", "off")
+        modes = ("standard", "optimized", "fast", "hybrid", "off")
         processing["correction_mode"] = modes[pick(list(modes), modes.index(processing["correction_mode"]) + 1)]
         processing["correction_output"] = ("full", "sparse")[pick(
             ["full", "sparse"], ("full", "sparse").index(processing["correction_output"]) + 1)]
@@ -582,6 +582,9 @@ def slice_options(cfg):
         strategies = ("fixed", "adaptive")
         processing["correction_batch_strategy"] = strategies[pick(
             list(strategies), strategies.index(processing["correction_batch_strategy"]) + 1)]
+        measures = ("sentences", "characters", "tokens")
+        processing["correction_batch_measure"] = measures[pick(
+            ["按句数", "按字符数", "按 usage 校准 Token"], measures.index(processing["correction_batch_measure"]) + 1)]
         while True:
             value = ask("纠错批大小，1～50", processing["correction_batch_size"])
             try:
@@ -874,11 +877,12 @@ def recover_from_output(cfg):
     import config as app_config
     processing = {k: app_config._cfg[k] for k in
                   ("correction_mode", "correction_output", "correction_domain", "correction_batch_size",
-                   "correction_batch_strategy")}
+                   "correction_batch_strategy", "correction_batch_measure")}
     stage = state.get("stages", {}).get("3", {})
     for key, field in (("mode", "correction_mode"), ("output", "correction_output"),
                        ("domain", "correction_domain"), ("batch_size", "correction_batch_size"),
-                       ("batch_strategy", "correction_batch_strategy")):
+                       ("batch_strategy", "correction_batch_strategy"),
+                       ("batch_measure", "correction_batch_measure")):
         if key in stage:
             processing[field] = stage[key]
     processing.update(asr_timing_policy=timing, asr_allow_chunk_fallback=False, asr_save_raw=False)
