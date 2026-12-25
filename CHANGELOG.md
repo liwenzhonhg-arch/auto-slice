@@ -1,5 +1,13 @@
 # 变更记录
 
+## V4.5 LLM 工作流专项
+
+- 复用 V4.4.1 的 optimized 差量纠错，增加逐项拒绝原因、数字/结论/实体保护、请求关联 ID 和检查点身份校验。
+- 按完整术语 Prompt 预算缩小采样；批量支持句数、字符数和有真实 usage 校准时的 Token 估计，自适应调整有日志记录。
+- 增加默认关闭的 hybrid 规则预处理与疑似句筛选，保留 legacy/standard 和 optimized 路径。
+- 增加模型级 adapter 应用策略与直接从 body.jsonl 执行的隔离 benchmark；新增审计、架构、benchmark、验证和 K3 部署文档。
+- 未执行 K3 实机测试；性能目标、Bundle 参数支持和 Hybrid 质量仍待现场验证。
+
 ## V4.4.1 LLM 推理性能优化
 
 - 增加 Manager SSE 分块转发，记录首个非空内容、usage、结束标记和断连；保留非流式 API、lease、请求隔离和模型回收。

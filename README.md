@@ -1,3 +1,14 @@
+# Auto-Slice V4.5 LLM 工作流专项
+
+V4.5 在独立分支重构 LLM 纠错、完整 Prompt 预算、批量策略、模型 adapter 和独立 LLM-only Benchmark。Hybrid 是默认关闭的实验模式；不包含 K3 实测性能或质量结论。
+
+- [V4.5 源码审计](docs/V4.5_SOURCE_AUDIT.md)
+- [V4.5 架构说明](docs/V4.5_ARCHITECTURE.md)
+- [V4.5 纠错优化](docs/V4.5_LLM_OPTIMIZATION.md)
+- [V4.5 LLM Benchmark](docs/V4.5_BENCHMARK.md)
+- [V4.5 测试报告](docs/V4.5_TEST_REPORT.md)
+- [V4.5 K3 部署与回退](docs/V4.5_DEPLOYMENT.md)
+
 # Auto-Slice V4.4
 
 V4.3.1 增加 ASR 时间戳分级容错、有限诊断、旧任务部分缓存校验恢复和独立短音频诊断。默认兼容模式允许使用经过验证的句级时间戳，分块估算须显式选择。K3 异常原始响应尚未取得，真实故障仍需现场验证。
