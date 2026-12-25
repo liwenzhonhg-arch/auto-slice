@@ -1,3 +1,4 @@
+import io
 import os
 import shutil
 import subprocess
@@ -5,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from contextlib import redirect_stderr
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -27,6 +29,23 @@ class ManagerServiceTests(unittest.TestCase):
         self.assertEqual(value, '"path with space/%%\\\"/file"')
         with self.assertRaises(ValueError):
             service.systemd_quote("bad\npath")
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux host service required")
+    def test_manager_service_refuses_to_run_inside_the_container(self):
+        output = io.StringIO()
+        with patch.dict(os.environ, {"AUTOSLICE_IN_CONTAINER": "1"}), redirect_stderr(output):
+            with self.assertRaises(SystemExit) as raised:
+                service.main(["doctor"])
+        self.assertEqual(raised.exception.code, 2)
+        self.assertIn("宿主机普通用户", output.getvalue())
+
+    @unittest.skipUnless(sys.platform == "linux", "Linux loginctl required")
+    def test_linger_state_is_read_from_loginctl_without_enabling_privilege(self):
+        with patch.object(service.shutil, "which", return_value="/usr/bin/loginctl"), \
+             patch.object(service.subprocess, "run", return_value=subprocess.CompletedProcess(
+                 ["loginctl"], 0, stdout="yes\n", stderr="")) as run:
+            self.assertTrue(service.linger_state())
+        self.assertEqual(run.call_args.args[0][:2], ["/usr/bin/loginctl", "show-user"])
 
     def test_fallback_record_rejects_a_different_uid(self):
         with tempfile.TemporaryDirectory() as temp:
@@ -60,10 +79,24 @@ class ManagerServiceTests(unittest.TestCase):
             profile = (home / ".profile").read_text(encoding="utf-8")
             self.assertIn("Auto-Slice user command path", profile)
             launch_env = dict(env, PATH=str(installed.parent) + os.pathsep + env.get("PATH", ""))
-            help_result = subprocess.run([str(installed), "help"], cwd=home, env=launch_env,
+            help_result = subprocess.run([str(installed), "--help"], cwd=home, env=launch_env,
                                          capture_output=True, text=True, encoding="utf-8")
             self.assertEqual(help_result.returncode, 0, help_result.stderr)
-            self.assertIn("启动中文交互式 Agent", help_result.stdout)
+            self.assertIn("启动应用", help_result.stdout)
+            version_result = subprocess.run([str(installed), "--version"], cwd=home, env=launch_env,
+                                            capture_output=True, text=True, encoding="utf-8")
+            self.assertEqual(version_result.returncode, 0, version_result.stderr)
+            self.assertEqual(version_result.stdout.strip(), "Auto-Slice 4.5.1")
+
+    @unittest.skipUnless(shutil.which("bash") and os.name == "posix", "requires Linux/macOS bash")
+    def test_container_cli_never_routes_to_host_manager_or_docker(self):
+        env = dict(os.environ, AUTOSLICE_IN_CONTAINER="1")
+        for command, message in (("manager", "宿主机普通用户"), ("host", "不能从容器调用")):
+            with self.subTest(command=command):
+                result = subprocess.run(["bash", str(ROOT / "bin/autoslice"), command], cwd=ROOT,
+                                        env=env, capture_output=True, text=True, encoding="utf-8", timeout=10)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
 
 
 if __name__ == "__main__":

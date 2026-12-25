@@ -16,6 +16,7 @@ from . import cli_tasks
 from .client import ManagerClient, ManagerClientError
 from .model_registry import STAGE_ROLES, validate_value
 from .plans import PHASES, PresetStore, verify_task_weights
+from .version import VERSION
 from state import write_json, write_text
 
 MEDIA_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v", ".mpeg", ".mpg",
@@ -60,6 +61,27 @@ def manager_info(cfg):
 
 def client_for(cfg):
     return ManagerClient(cfg["manager_url"], token_file=cfg["token_file"])
+
+
+def wait_for_manager(cfg=None, wait_seconds=10, client=None):
+    client = client or client_for(cfg)
+    deadline = time.monotonic() + wait_seconds
+    last_error = None
+    announced = False
+    while True:
+        try:
+            return client.request("/v1/status", timeout=min(2, max(.2, deadline - time.monotonic())))
+        except ManagerClientError as exc:
+            last_error = exc
+            if exc.status is not None and exc.status < 500:
+                raise
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise last_error
+            if not announced:
+                print("等待宿主机 Model Manager 就绪…", flush=True)
+                announced = True
+            time.sleep(min(1, remaining))
 
 def error_text(exc):
     if isinstance(exc, ManagerClientError):
@@ -201,7 +223,12 @@ def setup(args):
         if not args.force and (args.non_interactive or not yes("已有配置，重新配置？", False)):
             print("保留现有配置。")
             return 0
-        old = read_config()
+        try:
+            old = read_config()
+        except (OSError, ValueError) as exc:
+            if not args.force:
+                raise ValueError("CLI 配置无法读取；如需重新创建，请运行 autoslice setup --force") from exc
+            old = {}
     interactive = not args.non_interactive
     url = args.manager_url or old.get("manager_url") or os.environ.get(
         "AUTOSLICE_MANAGER_URL", "http://127.0.0.1:8799")
@@ -230,7 +257,7 @@ def setup(args):
     if not token:
         raise ValueError("令牌不能为空")
     client = ManagerClient(url, token=token)
-    client.request("/v1/status", timeout=5)
+    wait_for_manager(client=client)
     client.catalog()
     snapshot = client.validate()
     verify_task_weights(snapshot, {"timestamps_only": False, "descriptions": False}, "standard")
@@ -248,6 +275,42 @@ def setup(args):
     save_config(cfg)
     print("配置已保存", path)
     return doctor(cfg)
+
+
+def startup_config():
+    path = config_path()
+    if path.is_file():
+        try:
+            cfg = read_config()
+        except (OSError, ValueError) as exc:
+            print("CLI 配置无法读取：" + str(exc))
+            print("检查配置文件，或运行 autoslice setup --force 重新配置。")
+            return None
+    elif path.exists():
+        print("CLI 配置路径不是文件：", path)
+        return None
+    else:
+        if not sys.stdin.isatty():
+            raise ValueError("首次运行需要交互配置；请在容器终端运行 autoslice")
+        result = setup(argparse.Namespace(force=False, non_interactive=False, manager_url=None, materials=None,
+                                          output=None, token_stdin=False, token_file=None))
+        if result:
+            return None
+        cfg = read_config()
+
+    rows = local_checks(cfg)
+    if any(status == "bad" for status, _, _ in rows):
+        print("启动检查未通过：")
+        show_checks(rows)
+        print("修复所列环境问题后重新运行 autoslice；需要详情时运行 autoslice doctor。")
+        return None
+    try:
+        wait_for_manager(cfg)
+    except (OSError, ValueError, ManagerClientError) as exc:
+        print("Model Manager 未连接：" + error_text(exc))
+        print("宿主机用户服务会按部署配置自动恢复；检查宿主机服务状态后再运行 autoslice。")
+        return None
+    return cfg
 
 
 def probe_media(path):
@@ -894,12 +957,14 @@ def recover_from_output(cfg):
     prepare_and_launch(spec, [media], cfg, [output], retry=True)
 
 
-def retry_menu(cfg):
+def resume_history(cfg, run_id=None):
     try:
-        if pick(["从任务历史恢复", "从 V4.3 旧输出目录恢复"], 1) == 1:
-            recover_from_output(cfg)
-            return
-        record = select_run(retry_only=True)
+        if run_id:
+            record = cli_tasks.load_run(run_id)
+            if record["status"] not in ("failed", "cancelled", "interrupted"):
+                raise ValueError("该任务当前不能恢复：" + STATUS.get(record["status"], record["status"]))
+        else:
+            record = select_run(retry_only=True)
         rows = cli_tasks.task_states(record)
         eligible = [i for i, r in enumerate(rows)
                     if r.get("status") in ("failed", "cancelled", "running", "pending", None)]
@@ -921,7 +986,9 @@ def retry_menu(cfg):
         old = cli_tasks.TaskSpec.from_document(record["spec"])
         snapshot = client_for(cfg).validate(snapshot=old.snapshot)
         sources = [rows[i]["source"] for i in chosen]
-        timing = asr_policy(old.processing.get("asr_timing_policy", "compatible"))
+        timing = old.processing.get("asr_timing_policy", "compatible")
+        if timing not in ("strict", "compatible", "estimate"):
+            raise ValueError("任务记录中的 ASR 时间戳策略无效")
         processing = dict(old.processing, asr_timing_policy=timing, asr_allow_chunk_fallback=False)
         from asr_recovery import is_baseline_output
         reuse, outputs = {}, []
@@ -938,6 +1005,17 @@ def retry_menu(cfg):
                        snapshot=snapshot, processing=processing, reuse_sources=reuse)
         media = [probe_media(p) for p in sources]
         prepare_and_launch(spec, media, cfg, outputs, retry=True)
+    except Back:
+        return 0
+    return 0
+
+
+def retry_menu(cfg):
+    try:
+        if pick(["从任务历史恢复", "从 V4.3 旧输出目录恢复"], 1) == 1:
+            recover_from_output(cfg)
+            return
+        resume_history(cfg)
     except Back:
         return
 
@@ -967,14 +1045,10 @@ def interactive_probe(cfg):
 
 
 def interactive():
-    try:
-        cfg = read_config()
-    except ValueError:
-        if not sys.stdin.isatty():
-            raise
-        setup(argparse.Namespace(force=False, non_interactive=False, manager_url=None, materials=None,
-                                 output=None, token_stdin=False, token_file=None))
-        cfg = read_config()
+    cfg = startup_config()
+    if cfg is None:
+        return 1
+    runtime_ready = all(status != "bad" for status, _, _ in local_checks(cfg))
     while True:
         try:
             try:
@@ -983,11 +1057,11 @@ def interactive():
             except (OSError, ValueError, ManagerClientError):
                 manager = "离线"
             active = [r for r in cli_tasks.list_runs() if r["status"] in ("queued", "running")]
-            print("\n================================================")
-            print("         AUTO-SLICE V4.3.1 | K3 AGENT")
-            print("================================================")
-            print("模型管理器：" + manager)
-            print("运行环境：" + ("正常" if all(s != "bad" for s, _, _ in local_checks(cfg)) else "需要检查"))
+            print(f"\nAuto-Slice {VERSION}")
+            print("工作目录：", Path.cwd())
+            print("Python：", sys.executable)
+            print("Model Manager：" + manager + "  " + cfg["manager_url"])
+            print("运行环境：" + ("正常" if runtime_ready else "需要检查"))
             count = 0
             for record in active:
                 if record["status"] == "queued":
@@ -996,9 +1070,10 @@ def interactive():
                     count += sum(r.get("status") not in ("completed", "failed", "cancelled")
                                  for r in cli_tasks.task_states(record))
             print("当前任务：", count)
+            print("模型在任务阶段按需加载，不会因启动 CLI 而加载。")
             print("\n1. 新建单视频任务\n2. 新建批量任务\n3. 模型管理与配置预设")
             print("4. 查看任务队列及进度\n5. 查看历史任务和输出结果")
-            print("6. 恢复失败或取消的任务\n7. 系统环境检查\n8. ASR 独立诊断\n0. 退出")
+            print("6. 恢复失败或取消的任务（autoslice resume）\n7. 系统环境检查\n8. ASR 独立诊断\n0. 退出")
             choice = input("请选择操作：").strip()
             if choice == "0":
                 print("退出 CLI。" + ("后台任务继续运行。" if active else ""))
@@ -1029,8 +1104,11 @@ def interactive():
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    sub = parser.add_subparsers(dest="action", required=True)
-    sub.add_parser("start")
+    parser.add_argument("--version", action="version", version="Auto-Slice " + VERSION)
+    sub = parser.add_subparsers(dest="action")
+    sub.add_parser("start", help="启动交互式工作台")
+    resume = sub.add_parser("resume", help="选择并恢复失败、中断或取消的任务")
+    resume.add_argument("run_id", nargs="?")
     sub.add_parser("doctor")
     from . import asr_probe
     asr_probe.add_arguments(sub.add_parser("diagnose-asr"))
@@ -1044,13 +1122,20 @@ def main(argv=None):
     p.add_argument("--materials")
     p.add_argument("--output")
     args = parser.parse_args(argv)
+    if args.action in (None, "start"):
+        return interactive()
     if args.action == "setup":
         return setup(args)
     if args.action == "doctor":
         return doctor()
     if args.action == "diagnose-asr":
         return asr_probe.run(args, read_config())
-    return interactive()
+    if args.action == "resume":
+        cfg = startup_config()
+        if cfg is None:
+            return 1
+        return resume_history(cfg, args.run_id)
+    parser.error("未知操作")
 
 
 if __name__ == "__main__":

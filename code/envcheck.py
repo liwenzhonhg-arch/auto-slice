@@ -31,6 +31,16 @@ def check_model(kind):
 def check_processing():
     """Check the dependencies used by the scheduled video pipeline."""
     results = [("ok" if sys.version_info >= (3, 11) else "bad", "Python", sys.version.split()[0])]
+    for label, module in (("FastAPI", "fastapi"), ("Uvicorn", "uvicorn"), ("Pillow", "PIL")):
+        available = importlib.util.find_spec(module) is not None
+        results.append(("ok" if available else "bad", label,
+                        "installed" if available else "missing from selected Python"))
+    try:
+        name = multipart_module()
+        upload_route()
+        results.append(("ok", "python-multipart", name + "; upload route verified"))
+    except (ImportError, RuntimeError) as exc:
+        results.append(("bad", "python-multipart", str(exc)))
     for tool in ("ffmpeg", "ffprobe"):
         ok = bool(shutil.which(tool))
         results.append(("ok" if ok else "bad", tool, "available" if ok else "not found"))

@@ -16,6 +16,7 @@ DEFAULT_CONFIG = Path("~/.config/auto-slice-v4/manager.json")
 sys.path.insert(0, str(ROOT))
 from v4_runtime.manager import read_config
 from v4_runtime.processes import fingerprint, same_process
+from scripts.container_runtime import in_container
 
 
 def config_path(value):
@@ -29,6 +30,20 @@ def systemd_available():
     result = subprocess.run([systemctl, "--user", "show-environment"],
                             capture_output=True, text=True, timeout=5)
     return result.returncode == 0
+
+
+def linger_state():
+    loginctl = shutil.which("loginctl")
+    if not loginctl:
+        return None
+    try:
+        result = subprocess.run([loginctl, "show-user", str(os.getuid()), "-p", "Linger", "--value"],
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode:
+        return None
+    return result.stdout.strip().lower() == "yes"
 
 
 def systemd_call(*args, check=True):
@@ -240,14 +255,20 @@ def install(path, enable, start):
         elif unmanaged_active:
             print("检测到用户服务以外的管理器已在运行；服务单元已写入但本次未启动，避免重复占用模型端口。")
             print("停止原管理器后运行 autoslice manager start，可切换到用户服务管理。")
-        if enable and not unmanaged_active:
+        autostart_enabled = enable and not unmanaged_active
+        if autostart_enabled:
             systemd_call("enable", UNIT_NAME)
             print("已设置在该用户的 systemd 会话启动时自动启动。")
         elif not unmanaged_active and sys.stdin.isatty():
             answer = input("是否启用用户会话自动启动？输入 yes 确认：").strip().lower()
             if answer == "yes":
                 systemd_call("enable", UNIT_NAME)
+                autostart_enabled = True
                 print("已启用用户会话自动启动。")
+        if autostart_enabled and linger_state() is not True:
+            user = os.environ.get("USER") or str(os.getuid())
+            print("无人登录时也要在主机开机后启动，请由主机管理员一次性启用用户驻留：")
+            print("loginctl enable-linger " + user)
         print("服务单元：", target)
     else:
         if enable:
@@ -289,6 +310,8 @@ def main(argv=None):
 
     if sys.platform != "linux" or not hasattr(os, "geteuid"):
         parser.error("Model Manager 服务只支持 Linux 宿主机")
+    if in_container():
+        parser.error("Model Manager 由宿主机普通用户运行；容器只连接其 API")
     if os.geteuid() == 0:
         parser.error("请以宿主机普通用户运行；模型管理器不能以 root 启动")
     path = config_path(args.config)

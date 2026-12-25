@@ -72,6 +72,7 @@ class CliInteractionTests(unittest.TestCase):
         cfg = {"manager_url": "http://127.0.0.1:1", "token_file": "/missing",
                "materials": "/missing", "output": "/tmp"}
         with mock.patch.object(ui, "read_config", return_value=cfg), \
+             mock.patch.object(ui, "startup_config", return_value=cfg), \
              mock.patch.object(ui, "client_for") as client, \
              mock.patch.object(ui, "local_checks", return_value=[]), \
              mock.patch.object(tasks, "list_runs", return_value=[]), \
@@ -87,6 +88,67 @@ class CliInteractionTests(unittest.TestCase):
             ui.prepare_and_launch(spec, [], cfg, ["/tmp/out/a"])
             preview.assert_called_once()
             launch.assert_not_called()
+
+    def test_startup_blocks_missing_dependencies_before_connecting(self):
+        cfg = {"manager_url": "http://127.0.0.1:8799", "token_file": "/token",
+               "materials": "/media", "output": "/out"}
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "cli.json"
+            path.write_text("{}", encoding="utf-8")
+            with mock.patch.object(ui, "config_path", return_value=path), \
+                 mock.patch.object(ui, "read_config", return_value=cfg), \
+                 mock.patch.object(ui, "local_checks", return_value=[("bad", "Pillow", "missing")]), \
+                 mock.patch.object(ui, "wait_for_manager") as wait, redirect_stdout(output):
+                self.assertIsNone(ui.startup_config())
+        wait.assert_not_called()
+        self.assertIn("Pillow", output.getvalue())
+        self.assertIn("autoslice doctor", output.getvalue())
+
+    def test_startup_waits_for_manager_restart_without_loading_a_model(self):
+        from v4_runtime.client import ManagerClientError
+        cfg = {"manager_url": "http://127.0.0.1:8799", "token_file": "/token"}
+        client = mock.Mock()
+        client.request.side_effect = [ManagerClientError("Cannot reach Model Manager: URLError"),
+                                      {"status": "idle", "role": None}]
+        with mock.patch.object(ui, "client_for", return_value=client), mock.patch.object(ui.time, "sleep"):
+            self.assertEqual(ui.wait_for_manager(cfg)["status"], "idle")
+        self.assertEqual(client.request.call_count, 2)
+        client.request.assert_called_with("/v1/status", timeout=2)
+
+    def test_resume_command_and_python_version_option(self):
+        cfg = {"manager_url": "http://127.0.0.1:8799"}
+        run_id = "0123456789ab"
+        with mock.patch.object(ui, "startup_config", return_value=cfg), \
+             mock.patch.object(ui, "resume_history", return_value=0) as resume:
+            self.assertEqual(ui.main(["resume", run_id]), 0)
+        resume.assert_called_once_with(cfg, run_id)
+        output = io.StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as raised:
+            ui.main(["--version"])
+        self.assertEqual(raised.exception.code, 0)
+        self.assertIn("Auto-Slice 4.5.1", output.getvalue())
+
+    def test_resume_history_reuses_existing_task_snapshot_and_output(self):
+        media = "/tmp/恢复素材.mp4"
+        old = tasks.TaskSpec("single", [media], "/tmp/results", {"models": {}},
+                             {"chapter_mode": "balanced"}, {"asr_timing_policy": "compatible"})
+        record = {"id": "0123456789ab", "status": "failed", "spec": old.document(),
+                  "outputs": ["/tmp/results/恢复素材"]}
+        rows = [{"status": "failed", "source": media, "out": record["outputs"][0]}]
+        client = mock.Mock()
+        client.validate.return_value = old.snapshot
+        with mock.patch.object(tasks, "load_run", return_value=record), \
+             mock.patch.object(tasks, "task_states", return_value=rows), \
+             mock.patch.object(ui, "client_for", return_value=client), \
+             mock.patch.object(ui, "probe_media", return_value={"path": media}), \
+             mock.patch.object(ui, "prepare_and_launch") as launch, \
+             mock.patch("builtins.input", return_value="a"):
+            self.assertEqual(ui.resume_history({}, record["id"]), 0)
+        launch.assert_called_once()
+        self.assertEqual(launch.call_args.args[0].sources, [media])
+        self.assertEqual(launch.call_args.args[3], record["outputs"])
+        self.assertTrue(launch.call_args.kwargs["retry"])
 
     def test_parameter_definitions_and_offline_doctor(self):
         with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {}, clear=True), \
@@ -250,9 +312,13 @@ class CliIntegration(unittest.TestCase):
         self.assertEqual(first["status"], "failed")
         fail.unlink()
         before = len(self.rows())
-        retry_plan = tasks.preview(spec, self.manager, first["outputs"])
-        self.assertNotIn("asr", [r["role"] for r in retry_plan["model_load_order"]])
-        retry = self.wait_run(tasks.launch(spec, self.manager, retry_plan, first["outputs"], retry=True))
+        old_runs = {r["id"] for r in tasks.list_runs()}
+        cfg = {"manager_url": self.url, "token_file": str(self.token)}
+        with mock.patch("builtins.input", return_value="a"), mock.patch.object(ui, "yes", return_value=True):
+            self.assertEqual(ui.resume_history(cfg, first["id"]), 0)
+        resumed = [r for r in tasks.list_runs() if r["id"] not in old_runs]
+        self.assertEqual(len(resumed), 1)
+        retry = self.wait_run(resumed[0]["id"])
         self.assertEqual(retry["status"], "completed", retry)
         self.assertFalse(any(r["kind"] == "start" and r["role"] == "asr" for r in self.rows()[before:]))
         self.assert_exclusive()

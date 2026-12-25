@@ -1,3 +1,10 @@
+# Auto-Slice V4.5.1
+
+V4.5.1 把日常入口收敛到 `autoslice`、`autoslice --help`、`autoslice --version` 和 `autoslice resume`。容器内一次安装命令链接后，从任意目录启动；首次运行配置并检查环境，后续复用保存的配置。宿主机 Model Manager 继续使用现有用户服务和阶段调度。
+
+- [V4.5.1 CLI 安装与使用](docs/V4.5.1_CLI_DEPLOYMENT.md)
+- [V4.5.1 本地测试与 K3 验收边界](docs/V4.5.1_TEST_REPORT.md)
+
 # Auto-Slice V4.5 LLM 工作流专项
 
 V4.5 在独立分支重构 LLM 纠错、完整 Prompt 预算、批量策略、模型 adapter 和独立 LLM-only Benchmark。Hybrid 是默认关闭的实验模式；不包含 K3 实测性能或质量结论。
